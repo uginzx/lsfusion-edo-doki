@@ -1,0 +1,479 @@
+// ЭДО через сервис Доки (АО «Калуга Астрал», тот же кабинет, что 1С-ЭДО) для конфигураций на MyCompany 6.x.
+// УПД по счёту (Invoice) формируется в XML по формату ФНС 5.03 (функция ДОП) и загружается в Доки черновиком;
+// подписывает и отправляет его пользователь в веб-кабинете Доки (https://1cdocs.ru).
+// API Доки: https://info.1cdocs.ru/docs/main/api/intro
+// Вариант для lsFusion 6.2 и MyCompany 6.2. Лицензия: Apache License 2.0 (см. LICENSE). Версия 1.1.0.
+MODULE EdoDoki;
+
+REQUIRE InvoicePrintRu, InvoicingSettings;
+
+NAMESPACE EdoDoki;
+
+// ---------- настройки ----------
+
+edoUrl 'Адрес API Доки (если не основной)' = DATA STRING[100] ();
+edoApiUrl () = OVERRIDE edoUrl(), r'https://api.doc.astral.ru';
+edoToken 'Токен API Доки' = DATA STRING[1000] () CHARWIDTH 40;
+edoAbonentId 'ID организации в Доки' = DATA STRING[36] ();
+
+edoSignerName 'ФИО подписанта' = DATA STRING[150] () CHARWIDTH 30;
+edoSignerPosition 'Должность подписанта' = DATA STRING[128] () CHARWIDTH 30;
+
+edoHeaders = DATA LOCAL TEXT (TEXT);
+
+edoSetHeaders () {
+    edoHeaders(TEXT h) <- NULL;
+    edoHeaders(r'Authorization') <- r'Bearer ' + edoToken();
+    edoHeaders(r'abonentId') <- edoAbonentId();
+}
+
+// ---------- ИдЭДО участников ----------
+
+edoId 'ИдЭДО' = DATA STRING[100] (Partner) CHARWIDTH 20;
+
+// абоненты (свои организации) из Доки: GET /api/v1/abonents
+edoAbonentGuid = DATA LOCAL STRING[36] (INTEGER);
+edoAbonentGlobalId = DATA LOCAL STRING[100] (INTEGER);
+edoAbonentInn = DATA LOCAL STRING[12] (INTEGER);
+
+FORM edoAbonents
+    OBJECTS data = INTEGER
+    PROPERTIES(data) edoAbonentGuid EXTID 'id', edoAbonentGlobalId EXTID 'globalId', edoAbonentInn EXTID 'inn'
+    FILTERS imported(data)
+;
+
+// контрагенты из адресной книги Доки: GET /api/v1/counterparties/contacts
+GROUP edoCounterparty EXTID 'counterparty';
+
+edoContactGlobalId = DATA LOCAL STRING[100] (INTEGER);
+edoContactInn = DATA LOCAL STRING[12] (INTEGER);
+edoContactKpp = DATA LOCAL STRING[9] (INTEGER);
+
+// ИдЭДО контрагента ищется по ИНН и по КПП, если он есть с обеих сторон; идентификатор Калуги Астрал (2AE) в приоритете
+edoContactMatch (INTEGER j, Partner p) = edoContactInn(j) = inn(p) AND
+    (NOT kpp(p AS LegalEntity) OR NOT edoContactKpp(j) OR edoContactKpp(j) = kpp(p AS LegalEntity));
+
+FORM edoContacts
+    OBJECTS data = INTEGER
+    PROPERTIES(data) IN edoCounterparty edoContactGlobalId EXTID 'globalId', edoContactInn EXTID 'inn',
+                                        edoContactKpp EXTID 'kpp'
+    FILTERS imported(data)
+;
+
+// результат последней проверки подключения и загрузки ИдЭДО (показывается в мастере)
+edoConnectionStatus 'Подключение' = DATA STRING[300] () CHARWIDTH 50;
+edoContactsStatus 'Контрагенты' = DATA STRING[300] () CHARWIDTH 50;
+
+// шаг 2: проверка токена, ID организации в Доки и ИдЭДО своих компаний (по ИНН)
+edoConnect 'Проверить подключение' () {
+    IF NOT edoToken() THEN {
+        MESSAGE 'Сначала вставьте токен API Доки';
+        RETURN;
+    }
+    NEWSESSION {
+        LOCAL result = FILE ();
+        edoSetHeaders();
+        TRY {
+            EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/abonents' HEADERS edoHeaders TO result;
+        } CATCH {
+            edoConnectionStatus() <- STRING[300]('Ошибка: ' + (IF statusHttp() = 401 THEN 'токен не принят (неверный или истёк)'
+                                                               ELSE messageCaughtException()));
+            APPLY;
+            RETURN;
+        }
+        IMPORT edoAbonents JSON FROM result();
+        edoAbonentId() <- GROUP MAX edoAbonentGuid(INTEGER j) IF (GROUP SUM 1 IF inn(Company c) = edoAbonentInn(j));
+        edoId(Company c) <- (GROUP MAX edoAbonentGlobalId(INTEGER j) IF edoAbonentInn(j) = inn(c))
+            WHERE (GROUP SUM 1 IF edoAbonentInn(INTEGER k) = inn(c));
+        edoConnectionStatus() <- STRING[300](IF edoAbonentId() THEN
+            'Подключено: ' + (GROUP CONCAT (CONCAT ' ', name(Company c), edoId(c)) IF edoId(c), ', ' ORDER c)
+            ELSE 'Токен принят, но в Доки нет организации с ИНН ни одной из компаний: ' +
+                 (OVERRIDE (GROUP CONCAT edoAbonentInn(INTEGER j), ', ' ORDER j), 'нет организаций'));
+        APPLY;
+    }
+}
+
+// шаг 3: ИдЭДО контрагентов из адресной книги Доки, по 100 за запрос
+edoLoadContacts 'Загрузить ИдЭДО контрагентов' () {
+    IF NOT edoAbonentId() THEN {
+        MESSAGE 'Сначала проверьте подключение';
+        RETURN;
+    }
+    NEWSESSION {
+        LOCAL result = FILE ();
+        LOCAL offset = INTEGER ();
+        LOCAL page = INTEGER ();
+        offset() <- 0;
+        page() <- 100;
+        WHILE page() = 100 DO {
+            edoSetHeaders();
+            EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/counterparties/contacts?count=100&offset=' + offset()
+                HEADERS edoHeaders TO result;
+            IMPORT edoContacts JSON FROM result();
+            page() <- OVERRIDE (GROUP SUM 1 IF imported(INTEGER j)), 0;
+            edoId(Partner p) <- (GROUP LAST edoContactGlobalId(INTEGER j)
+                                    ORDER (IF left(edoContactGlobalId(j), 3) = r'2AE' THEN 1 ELSE 0), j
+                                    WHERE edoContactMatch(j, p))
+                WHERE (GROUP SUM 1 IF edoContactMatch(INTEGER k, p)) AND NOT p IS Company;
+            offset() <- offset() + page();
+        }
+        edoContactsStatus() <- STRING[300]('В адресной книге Доки: ' + offset() + ', найдено среди партнёров: ' +
+                                          (OVERRIDE (GROUP SUM 1 IF edoId(Partner p) AND NOT p IS Company), 0));
+        APPLY;
+    }
+}
+
+edoSync 'Загрузить ИдЭДО из Доки' () {
+    edoConnect();
+    edoLoadContacts();
+}
+
+EXTEND FORM partner
+    PROPERTIES(p) edoId
+;
+
+DESIGN partner {
+    legalInfoOptions {
+        MOVE PROPERTY(edoId(p));
+    }
+}
+
+// ---------- УПД (формат ФНС 5.03, функция ДОП) ----------
+
+edoDate (DATE d) = FORMULA STRING[10] 'to_char(($1), \'DD.MM.YYYY\')';
+edoDateCompact (DATE d) = FORMULA STRING[8] 'to_char(($1), \'YYYYMMDD\')';
+edoTime (DATETIME t) = FORMULA STRING[8] 'to_char(($1), \'HH24.MI.SS\')';
+
+// ФИО предпринимателя из наименования: без «ИП», «Индивидуальный предприниматель» и пояснений в скобках
+edoFio (STRING s) = FORMULA TEXT 'btrim(regexp_replace(regexp_replace(regexp_replace(($1), \'\\(.*?\\)\', \'\', \'g\'), \'(^|\\s)(ИП|Индивидуальный предприниматель)(?=\\s|$)\', \' \', \'gi\'), \'\\s+\', \' \', \'g\'))';
+edoFioPart (STRING s, INTEGER n) = FORMULA STRING[60] 'NULLIF(split_part(($1), \' \', ($2)), \'\')';
+edoFioRest (STRING s) = FORMULA STRING[60] 'NULLIF(btrim(substring(($1) from \'^\\S+\\s+\\S+(.*)$\')), \'\')';
+
+edoIsIp (Partner p) = length(inn(p)) = 12;
+edoFullFio (Partner p) = edoFio(OVERRIDE fullName(p), name(p)) IF edoIsIp(p);
+edoLastName (Partner p) = edoFioPart(edoFullFio(p), 1);
+edoFirstName (Partner p) = edoFioPart(edoFullFio(p), 2);
+edoMiddleName (Partner p) = edoFioRest(edoFullFio(p));
+edoInnFl (Partner p) = inn(p) IF edoIsIp(p);
+edoInnUl (Partner p) = inn(p) IF NOT edoIsIp(p);
+edoOrgName (Partner p) = (OVERRIDE fullName(p), name(p)) IF edoInnUl(p);
+edoKpp (Partner p) = kpp(p AS LegalEntity) IF edoInnUl(p);
+edoOgrnip (Partner p) = ogrn(p AS LegalEntity) IF edoIsIp(p);
+
+// подписант: из настроек, а у предпринимателя по умолчанию он сам
+edoSignerFio (Partner c) = OVERRIDE edoFio(edoSignerName()), edoFullFio(c);
+edoSignerPositionOf (Partner c) = OVERRIDE edoSignerPosition(), ('Индивидуальный предприниматель' IF edoIsIp(c)), 'Руководитель';
+
+edoGuid 'GUID файла УПД' = DATA STRING[36] (Invoice);
+edoDraftId 'Черновик в Доки' = DATA STRING[36] (Invoice) CHARWIDTH 12;
+edoDraftDateTime 'Загружен в Доки' = DATA DATETIME (Invoice);
+
+edoFileId (Invoice i) = r'ON_NSCHFDOPPR_' + edoId(customer(i)) + r'_' + edoId(company(i)) + r'_' +
+                        edoDateCompact(date(i)) + r'_' + edoGuid(i) + r'_0_0_0_0_0_00';
+
+edoTax (InvoiceLine l) = taxAmount(l) IF taxAmount(l) > 0;
+edoNet (InvoiceLine l) = amount(l) (-) edoTax(l);
+edoNet (Invoice i) = GROUP SUM edoNet(InvoiceLine l) IF invoice(l) = i;
+edoTax (Invoice i) = GROUP SUM edoTax(InvoiceLine l) IF invoice(l) = i;
+
+GROUP edoDoc EXTID 'Документ';
+GROUP edoInv EXTID 'СвСчФакт' : edoDoc;
+
+GROUP edoSel EXTID 'СвПрод' : edoInv;
+GROUP edoSelId EXTID 'ИдСв' : edoSel;
+GROUP edoSelIp EXTID 'СвИП' : edoSelId;
+GROUP edoSelFio EXTID 'ФИО' : edoSelIp;
+GROUP edoSelUl EXTID 'СвЮЛУч' : edoSelId;
+GROUP edoSelAdr EXTID 'Адрес' : edoSel;
+GROUP edoSelAdrInf EXTID 'АдрИнф' : edoSelAdr;
+GROUP edoSelBank EXTID 'БанкРекв' : edoSel;
+GROUP edoSelBankInf EXTID 'СвБанк' : edoSelBank;
+GROUP edoSelCont EXTID 'Контакт' : edoSel;
+
+GROUP edoShp EXTID 'ГрузОт' : edoInv;
+
+GROUP edoCns EXTID 'ГрузПолуч' : edoInv;
+GROUP edoCnsId EXTID 'ИдСв' : edoCns;
+GROUP edoCnsIp EXTID 'СвИП' : edoCnsId;
+GROUP edoCnsFio EXTID 'ФИО' : edoCnsIp;
+GROUP edoCnsUl EXTID 'СвЮЛУч' : edoCnsId;
+GROUP edoCnsAdr EXTID 'Адрес' : edoCns;
+GROUP edoCnsAdrInf EXTID 'АдрИнф' : edoCnsAdr;
+GROUP edoCnsCont EXTID 'Контакт' : edoCns;
+
+GROUP edoShipDoc EXTID 'ДокПодтвОтгрНом' : edoInv;
+
+GROUP edoBuy EXTID 'СвПокуп' : edoInv;
+GROUP edoBuyId EXTID 'ИдСв' : edoBuy;
+GROUP edoBuyIp EXTID 'СвИП' : edoBuyId;
+GROUP edoBuyFio EXTID 'ФИО' : edoBuyIp;
+GROUP edoBuyUl EXTID 'СвЮЛУч' : edoBuyId;
+GROUP edoBuyAdr EXTID 'Адрес' : edoBuy;
+GROUP edoBuyAdrInf EXTID 'АдрИнф' : edoBuyAdr;
+GROUP edoBuyCont EXTID 'Контакт' : edoBuy;
+
+GROUP edoCur EXTID 'ДенИзм' : edoInv;
+
+GROUP edoTab EXTID 'ТаблСчФакт' : edoDoc;
+GROUP edoLineDop EXTID 'ДопСведТов';
+GROUP edoLineExc EXTID 'Акциз';
+GROUP edoLineTax EXTID 'СумНал';
+GROUP edoTot EXTID 'ВсегоОпл' : edoTab;
+GROUP edoTotTax EXTID 'СумНалВсего' : edoTot;
+
+GROUP edoTrf EXTID 'СвПродПер' : edoDoc;
+GROUP edoTrfInf EXTID 'СвПер' : edoTrf;
+
+GROUP edoSgn EXTID 'Подписант' : edoDoc;
+GROUP edoSgnFio EXTID 'ФИО' : edoSgn;
+
+FORM edoUpd FORMEXTID 'Файл'
+    OBJECTS i = Invoice PANEL
+    PROPERTIES fileId = edoFileId(i) EXTID 'ИдФайл' ATTR, formatVersion = r'5.03' EXTID 'ВерсФорм' ATTR,
+               programVersion = r'lsFusion EdoDoki 1.1' EXTID 'ВерсПрог' ATTR
+
+    PROPERTIES IN edoDoc
+               knd = r'1115131' EXTID 'КНД' ATTR, function = r'ДОП' EXTID 'Функция' ATTR,
+               factName = 'Документ об отгрузке товаров (выполнении работ), передаче имущественных прав (документ об оказании услуг)' EXTID 'ПоФактХЖ' ATTR,
+               docName = 'Документ об отгрузке товаров (выполнении работ), передаче имущественных прав (документ об оказании услуг)' EXTID 'НаимДокОпр' ATTR,
+               infoDate = edoDate(currentDate()) EXTID 'ДатаИнфПр' ATTR,
+               infoTime = edoTime(currentDateTime()) EXTID 'ВремИнфПр' ATTR,
+               subject = (CONCAT ', ', (OVERRIDE fullName(company(i)), name(company(i))), 'ИНН ' + inn(company(i))) EXTID 'НаимЭконСубСост' ATTR
+
+    PROPERTIES IN edoInv number = number(i) EXTID 'НомерДок' ATTR, date = edoDate(date(i)) EXTID 'ДатаДок' ATTR
+
+    PROPERTIES IN edoSelIp selInnFl = edoInnFl(company(i)) EXTID 'ИННФЛ' ATTR, selOgrnip = edoOgrnip(company(i)) EXTID 'ОГРНИП' ATTR
+    PROPERTIES IN edoSelFio selLast = edoLastName(company(i)) EXTID 'Фамилия' ATTR, selFirst = edoFirstName(company(i)) EXTID 'Имя' ATTR,
+               selMiddle = edoMiddleName(company(i)) EXTID 'Отчество' ATTR
+    PROPERTIES IN edoSelUl selOrg = edoOrgName(company(i)) EXTID 'НаимОрг' ATTR, selInnUl = edoInnUl(company(i)) EXTID 'ИННЮЛ' ATTR,
+               selKpp = edoKpp(company(i)) EXTID 'КПП' ATTR
+    PROPERTIES IN edoSelAdrInf selCountry = (r'643' IF address(company(i))) EXTID 'КодСтр' ATTR,
+               selCountryName = ('Россия' IF address(company(i))) EXTID 'НаимСтран' ATTR,
+               selAddress = address(company(i)) EXTID 'АдрТекст' ATTR
+    PROPERTIES IN edoSelBank selAccount = numberCompanyAccount(i) EXTID 'НомерСчета' ATTR
+    PROPERTIES IN edoSelBankInf selBank = (nameBankCompanyAccount(i) IF numberCompanyAccount(i)) EXTID 'НаимБанк' ATTR,
+               selBic = (bicBankCompanyAccount(i) IF numberCompanyAccount(i)) EXTID 'БИК' ATTR,
+               selCorr = (correspondentAccountCompany(i) IF numberCompanyAccount(i)) EXTID 'КорСчет' ATTR
+    PROPERTIES IN edoSelCont selPhone = phone(company(i)) EXTID 'Тлф'
+
+    PROPERTIES IN edoShp shipperSame = 'он же' EXTID 'ОнЖе'
+
+    PROPERTIES IN edoCnsIp cnsInnFl = edoInnFl(customer(i)) EXTID 'ИННФЛ' ATTR, cnsOgrnip = edoOgrnip(customer(i)) EXTID 'ОГРНИП' ATTR
+    PROPERTIES IN edoCnsFio cnsLast = edoLastName(customer(i)) EXTID 'Фамилия' ATTR, cnsFirst = edoFirstName(customer(i)) EXTID 'Имя' ATTR,
+               cnsMiddle = edoMiddleName(customer(i)) EXTID 'Отчество' ATTR
+    PROPERTIES IN edoCnsUl cnsOrg = edoOrgName(customer(i)) EXTID 'НаимОрг' ATTR, cnsInnUl = edoInnUl(customer(i)) EXTID 'ИННЮЛ' ATTR,
+               cnsKpp = edoKpp(customer(i)) EXTID 'КПП' ATTR
+    PROPERTIES IN edoCnsAdrInf cnsCountry = (r'643' IF (OVERRIDE deliveryAddress(i), address(customer(i)))) EXTID 'КодСтр' ATTR,
+               cnsCountryName = ('Россия' IF (OVERRIDE deliveryAddress(i), address(customer(i)))) EXTID 'НаимСтран' ATTR,
+               cnsAddress = (OVERRIDE deliveryAddress(i), address(customer(i))) EXTID 'АдрТекст' ATTR
+    PROPERTIES IN edoCnsCont cnsPhone = phone(customer(i)) EXTID 'Тлф'
+
+    PROPERTIES IN edoShipDoc shipDocName = 'Универсальный передаточный документ' EXTID 'РеквНаимДок' ATTR,
+               shipDocNumber = number(i) EXTID 'РеквНомерДок' ATTR, shipDocDate = edoDate(date(i)) EXTID 'РеквДатаДок' ATTR
+
+    PROPERTIES IN edoBuyIp buyInnFl = edoInnFl(customer(i)) EXTID 'ИННФЛ' ATTR, buyOgrnip = edoOgrnip(customer(i)) EXTID 'ОГРНИП' ATTR
+    PROPERTIES IN edoBuyFio buyLast = edoLastName(customer(i)) EXTID 'Фамилия' ATTR, buyFirst = edoFirstName(customer(i)) EXTID 'Имя' ATTR,
+               buyMiddle = edoMiddleName(customer(i)) EXTID 'Отчество' ATTR
+    PROPERTIES IN edoBuyUl buyOrg = edoOrgName(customer(i)) EXTID 'НаимОрг' ATTR, buyInnUl = edoInnUl(customer(i)) EXTID 'ИННЮЛ' ATTR,
+               buyKpp = edoKpp(customer(i)) EXTID 'КПП' ATTR
+    PROPERTIES IN edoBuyAdrInf buyCountry = (r'643' IF address(customer(i))) EXTID 'КодСтр' ATTR,
+               buyCountryName = ('Россия' IF address(customer(i))) EXTID 'НаимСтран' ATTR,
+               buyAddress = address(customer(i)) EXTID 'АдрТекст' ATTR
+    PROPERTIES IN edoBuyCont buyPhone = phone(customer(i)) EXTID 'Тлф'
+
+    PROPERTIES IN edoCur currencyCode = r'643' EXTID 'КодОКВ' ATTR, currencyName = 'Российский рубль' EXTID 'НаимОКВ' ATTR
+
+    OBJECTS l = InvoiceLine EXTID 'СведТов' IN edoTab
+    PROPERTIES lineNo = index(l) EXTID 'НомСтр' ATTR, lineName = nameItem(l) EXTID 'НаимТов' ATTR,
+               lineOkei = (OVERRIDE legalCodeUom(l), r'796') EXTID 'ОКЕИ_Тов' ATTR, lineUom = namePrintUom(l) EXTID 'НаимЕдИзм' ATTR,
+               lineQty = printQuantity(l) EXTID 'КолТов' ATTR,
+               linePrice = (IF edoTax(l) THEN NUMERIC[16,2](NUMERIC[16,2](edoNet(l)) / printQuantity(l)) ELSE printPrice(l)) EXTID 'ЦенаТов' ATTR,
+               lineNet = edoNet(l) EXTID 'СтТовБезНДС' ATTR,
+               lineRate = (IF edoTax(l) THEN STRING[10](INTEGER(taxPercent(l))) + '%' ELSE 'без НДС') EXTID 'НалСт' ATTR,
+               lineAmount = amount(l) EXTID 'СтТовУчНал' ATTR
+    PROPERTIES IN edoLineDop lineKind = (r'1' IF l IS InvoiceLine) EXTID 'ПрТовРаб' ATTR,
+               lineCode = (OVERRIDE reference(item(l)), idItem(l)) EXTID 'КодТов' ATTR
+    PROPERTIES IN edoLineExc lineNoExcise = ('без акциза' IF l IS InvoiceLine) EXTID 'БезАкциз'
+    PROPERTIES IN edoLineTax lineTax = edoTax(l) EXTID 'СумНал', lineNoTax = ('без НДС' IF NOT edoTax(l)) EXTID 'БезНДС'
+    FILTERS invoice(l) = i
+
+    PROPERTIES IN edoTot totNet = edoNet(i) EXTID 'СтТовБезНДСВсего' ATTR, totAmount = amount(i) EXTID 'СтТовУчНалВсего' ATTR
+    PROPERTIES IN edoTotTax totTax = edoTax(i) EXTID 'СумНал', totNoTax = ('без НДС' IF NOT edoTax(i)) EXTID 'БезНДС'
+
+    PROPERTIES IN edoTrfInf transferText = 'Товары переданы' EXTID 'СодОпер' ATTR, transferDate = edoDate(date(i)) EXTID 'ДатаПер' ATTR,
+               transferNoBase = r'1' EXTID 'БезДокОснПер'
+
+    PROPERTIES IN edoSgn signerPosition = edoSignerPositionOf(company(i)) EXTID 'Должн' ATTR, signerAuthority = r'1' EXTID 'СпосПодтПолном' ATTR
+    PROPERTIES IN edoSgnFio sgnLast = edoFioPart(edoSignerFio(company(i)), 1) EXTID 'Фамилия' ATTR,
+               sgnFirst = edoFioPart(edoSignerFio(company(i)), 2) EXTID 'Имя' ATTR,
+               sgnMiddle = edoFioRest(edoSignerFio(company(i))) EXTID 'Отчество' ATTR
+;
+
+edoUpdFile = DATA LOCAL FILE ();
+
+// XML УПД в edoUpdFile; GUID файла назначается один раз и дальше не меняется
+edoMakeUpd (Invoice i) {
+    IF NOT edoGuid(i) THEN {
+        generateUUID();
+        edoGuid(i) <- generatedUUID();
+    }
+    EXPORT edoUpd OBJECTS i = i XML CHARSET 'windows-1251' TO edoUpdFile;
+}
+
+// что мешает отправить счёт в Доки
+edoError 'Что мешает отправке' (Invoice i) = CASE
+    WHEN NOT edoToken() OR NOT edoAbonentId() THEN 'Не настроено подключение к Доки (Настройки, вкладка «ЭДО (Доки)»)'
+    WHEN NOT edoId(company(i)) THEN 'У компании не заполнен ИдЭДО: загрузите ИдЭДО из Доки в настройках'
+    WHEN NOT customer(i) THEN 'В счёте не указан покупатель'
+    WHEN NOT edoId(customer(i)) THEN 'У покупателя «' + name(customer(i)) + '» нет ИдЭДО: его нет в адресной книге Доки или не совпадает ИНН/КПП'
+    WHEN edoIsIp(customer(i)) AND NOT edoFirstName(customer(i)) THEN 'Не удалось разобрать ФИО предпринимателя «' + name(customer(i)) + '»: укажите полное наименование в виде «Фамилия Имя Отчество»'
+    WHEN NOT (GROUP SUM 1 IF invoice(InvoiceLine l) = i) THEN 'В счёте нет строк';
+
+edoShowUpd 'XML УПД' (Invoice i) {
+    edoMakeUpd(i);
+    open(edoUpdFile(), edoFileId(i));
+}
+
+edoDraftResult = DATA LOCAL STRING[36] ();
+edoDraftMessage = DATA LOCAL TEXT ();
+edoDraftChanges = DATA LOCAL TEXT ();
+
+edoSendDraft 'Загрузить в Доки черновиком' (Invoice i) {
+    APPLY;
+    IF canceled() THEN RETURN;
+    IF edoError(i) THEN {
+        MESSAGE edoError(i);
+        RETURN;
+    }
+    IF edoDraftId(i) THEN {
+        ASK 'Этот счёт уже загружался в Доки (черновик ' + edoDraftId(i) + '). Загрузить ещё раз?' DO { } ELSE RETURN;
+    }
+    NEWSESSION {
+        edoMakeUpd(i);
+        LOCAL result = FILE ();
+        edoSetHeaders();
+        edoHeaders(r'Content-Type') <- r'multipart/form-data';
+        TRY {
+            EXTERNAL HTTP POST edoApiUrl() + r'/api/v3/drafts'
+                BODYPARAMNAMES r'AbonentId', r'DocumentFile;' + edoFileId(i) + r'.xml'
+                HEADERS edoHeaders
+                PARAMS edoAbonentId(), edoUpdFile()
+                TO result;
+        } CATCH {
+            MESSAGE 'Доки не приняли УПД: ' + messageCaughtException();
+            RETURN;
+        }
+        IMPORT JSON FROM result() TO() edoDraftResult = draftDocumentId, edoDraftMessage = message, edoDraftChanges = changes;
+        IF NOT edoDraftResult() THEN {
+            MESSAGE 'Доки не приняли УПД: ' + (OVERRIDE edoDraftMessage(), 'нет ответа');
+            RETURN;
+        }
+        edoDraftId(i) <- edoDraftResult();
+        edoDraftDateTime(i) <- currentDateTime();
+        APPLY;
+        MESSAGE 'УПД загружен в Доки черновиком. Откройте Доки, раздел «Черновики», проверьте, подпишите и отправьте.' +
+                (OVERRIDE '\nДоки изменили в документе: ' + edoDraftChanges(), '');
+    }
+}
+
+EXTEND FORM invoice
+    PROPERTIES(i) READONLY edoDraftId, edoDraftDateTime
+    PROPERTIES(i) edoSendDraft, edoShowUpd
+;
+
+DESIGN invoice {
+    details {
+        NEW edoDoki {
+            caption = 'ЭДО (Доки)';
+            MOVE PROPERTY(edoSendDraft(i));
+            MOVE PROPERTY(edoShowUpd(i));
+            MOVE PROPERTY(edoDraftId(i));
+            MOVE PROPERTY(edoDraftDateTime(i));
+        }
+    }
+}
+
+// ---------- мастер подключения ----------
+
+edoStep1 = TEXT('Войдите в Доки (https://1cdocs.ru) своей электронной подписью, откройте меню профиля внизу справа → «Токены API» → «Сгенерировать токен», скопируйте его и вставьте сюда.');
+edoStep3 = TEXT('ИдЭДО ищется в адресной книге Доки по ИНН (и КПП). Если покупателя нет в списке, пригласите его в Доки или проверьте ИНН/КПП в карточке партнёра.');
+edoStep4 = TEXT('Выберите счёт и посмотрите XML или загрузите его в Доки черновиком. Черновик никуда не уходит, пока вы не подпишете и не отправите его в Доки.');
+
+FORM edoWizard 'Мастер подключения Доки'
+    PROPERTIES() READONLY step1 = edoStep1
+    PROPERTIES() edoToken, edoUrl
+    PROPERTIES() edoConnect
+    PROPERTIES() READONLY edoConnectionStatus, edoAbonentId
+    PROPERTIES() edoSignerName, edoSignerPosition
+    PROPERTIES() READONLY step3 = edoStep3
+    PROPERTIES() edoLoadContacts
+    PROPERTIES() READONLY edoContactsStatus
+
+    OBJECTS p = Partner
+    PROPERTIES(p) READONLY name, inn
+    PROPERTIES(p) edoId
+    FILTERS inn(p)
+    FILTERGROUP edoFilter
+        FILTER 'С ИдЭДО' edoId(p) DEFAULT
+        FILTER 'Без ИдЭДО' NOT edoId(p)
+
+    OBJECTS i = Invoice PANEL
+    PROPERTIES(i) READONLY SELECTOR number
+    PROPERTIES(i) READONLY nameCustomer, edoError, edoDraftId
+    PROPERTIES(i) edoShowUpd, edoSendDraft
+    PROPERTIES() READONLY step4 = edoStep4
+;
+
+DESIGN edoWizard {
+    OBJECTS {
+        NEW edoStep1Box {
+            caption = '1. Токен API';
+            MOVE PROPERTY(step1) { valueHeight = -1; captionVertical = TRUE; caption = ''; }
+            MOVE PROPERTY(edoToken()) { echoSymbols = TRUE; }
+            MOVE PROPERTY(edoUrl());
+        }
+        NEW edoStep2Box {
+            caption = '2. Проверка подключения';
+            MOVE PROPERTY(edoConnect());
+            MOVE PROPERTY(edoConnectionStatus());
+            MOVE PROPERTY(edoAbonentId());
+            MOVE PROPERTY(edoSignerName());
+            MOVE PROPERTY(edoSignerPosition());
+        }
+        NEW edoStep3Box {
+            caption = '3. ИдЭДО контрагентов';
+            fill = 1;
+            MOVE PROPERTY(step3) { valueHeight = -1; captionVertical = TRUE; caption = ''; }
+            MOVE PROPERTY(edoLoadContacts());
+            MOVE PROPERTY(edoContactsStatus());
+            MOVE BOX(p);
+        }
+        NEW edoStep4Box {
+            caption = '4. Пробный УПД';
+            MOVE PROPERTY(step4) { valueHeight = -1; captionVertical = TRUE; caption = ''; }
+            MOVE BOX(i);
+        }
+    }
+}
+
+NAVIGATOR {
+    Invoicing.settings {
+        NEW edoWizard;
+    }
+}
+
+EXTEND FORM Invoicing.options
+    PROPERTIES() edoToken, edoUrl, edoAbonentId READONLY, edoSync
+;
+
+DESIGN Invoicing.options {
+    tabbedPane {
+        NEW edoDoki {
+            caption = 'ЭДО (Доки)';
+            MOVE PROPERTY(edoToken());
+            MOVE PROPERTY(edoUrl());
+            MOVE PROPERTY(edoAbonentId());
+            MOVE PROPERTY(edoSync());
+        }
+    }
+}

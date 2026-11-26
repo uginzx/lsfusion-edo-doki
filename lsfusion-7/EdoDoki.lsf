@@ -2,7 +2,7 @@
 // УПД по счёту (Invoice) формируется в XML по формату ФНС 5.03 (функция ДОП) и загружается в Доки черновиком;
 // подписывает и отправляет его пользователь в веб-кабинете Доки (https://1cdocs.ru).
 // API Доки: https://info.1cdocs.ru/docs/main/api/intro
-// Лицензия: Apache License 2.0 (см. LICENSE). Версия 1.0.0.
+// Вариант для lsFusion 7.0 и MyCompany 7 (ветка master). Лицензия: Apache License 2.0 (см. LICENSE). Версия 1.1.0.
 MODULE EdoDoki;
 
 REQUIRE InvoicePrintRu, InvoicingSettings;
@@ -230,7 +230,7 @@ GROUP edoSgnFio EXTID 'ФИО' : edoSgn;
 FORM edoUpd FORMEXTID 'Файл'
     OBJECTS i = Invoice PANEL
     PROPERTIES fileId = edoFileId(i) EXTID 'ИдФайл' ATTR, formatVersion = r'5.03' EXTID 'ВерсФорм' ATTR,
-               programVersion = r'lsFusion EdoDoki 1.0' EXTID 'ВерсПрог' ATTR
+               programVersion = r'lsFusion EdoDoki 1.1' EXTID 'ВерсПрог' ATTR
 
     PROPERTIES IN edoDoc
                knd = r'1115131' EXTID 'КНД' ATTR, function = r'ДОП' EXTID 'Функция' ATTR,
