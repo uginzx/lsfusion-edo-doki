@@ -1,11 +1,13 @@
-// ЭДО через сервис Доки (АО «Калуга Астрал», тот же кабинет, что 1С-ЭДО) для конфигураций на MyCompany 6.x.
-// УПД по счёту (Invoice) формируется в XML по формату ФНС 5.03 (функция ДОП) и загружается в Доки черновиком;
-// подписывает и отправляет его пользователь в веб-кабинете Доки (https://1cdocs.ru).
+// ЭДО через сервис Доки (АО «Калуга Астрал», тот же кабинет, что 1С-ЭДО) для конфигураций на MyCompany.
+// УПД по счёту (Invoice, ФНС 5.03, функция ДОП), УКД по возврату (ФНС 5.02), счёт на оплату PDF и любые файлы
+// загружаются в Доки черновиками; подписать и отправить их можно в кабинете Доки (https://1cdocs.ru) или прямо
+// из lsFusion — подпись ставится в браузере (Рутокен Плагин или КриптоПро ЭЦП Browser plug-in, web/init/edoDokiSign.js).
+// «Документы ЭДО»: входящие и исходящие документообороты со статусами; приглашения контрагентов в ЭДО.
 // API Доки: https://info.1cdocs.ru/docs/main/api/intro
-// Вариант для lsFusion 7.0 и MyCompany 7 (ветка master). Лицензия: Apache License 2.0 (см. LICENSE). Версия 1.1.0.
+// Вариант для lsFusion 7.0 и MyCompany 7 (ветка master). Лицензия: Apache License 2.0 (см. LICENSE). Версия 1.4.0.
 MODULE EdoDoki;
 
-REQUIRE InvoicePrintRu, InvoicingSettings;
+REQUIRE InvoicePrintRu, InvoicingSettings, CreditNote, BillCanceled, InvoiceShipment, SalesOrder;
 
 NAMESPACE EdoDoki;
 
@@ -48,6 +50,13 @@ GROUP edoCounterparty EXTID 'counterparty';
 edoContactGlobalId = DATA LOCAL STRING[100] (INTEGER);
 edoContactInn = DATA LOCAL STRING[12] (INTEGER);
 edoContactKpp = DATA LOCAL STRING[9] (INTEGER);
+edoContactGuid = DATA LOCAL STRING[36] (INTEGER);
+
+// партнёра нет в ЭДО: предложить пригласить (реализация — в разделе приглашений)
+edoOfferInvite ABSTRACT LIST (Partner);
+
+// ID контрагента в Доки (адресат неформализованных документов)
+edoCounterpartyId 'ID контрагента в Доки' = DATA STRING[36] (Partner);
 
 // ИдЭДО контрагента ищется по ИНН и по КПП, если он есть с обеих сторон; идентификатор Калуги Астрал (2AE) в приоритете
 edoContactMatch (INTEGER j, Partner p) = edoContactInn(j) = inn(p) AND
@@ -56,7 +65,7 @@ edoContactMatch (INTEGER j, Partner p) = edoContactInn(j) = inn(p) AND
 FORM edoContacts
     OBJECTS data = INTEGER
     PROPERTIES(data) IN edoCounterparty edoContactGlobalId EXTID 'globalId', edoContactInn EXTID 'inn',
-                                        edoContactKpp EXTID 'kpp'
+                                        edoContactKpp EXTID 'kpp', edoContactGuid EXTID 'id'
     FILTERS imported(data)
 ;
 
@@ -112,6 +121,10 @@ edoLoadContacts 'Загрузить ИдЭДО контрагентов' () {
             IMPORT edoContacts JSON FROM result();
             page() <- OVERRIDE (GROUP SUM 1 IF imported(INTEGER j)), 0;
             edoId(Partner p) <- (GROUP LAST edoContactGlobalId(INTEGER j)
+                                    ORDER (IF left(edoContactGlobalId(j), 3) = r'2AE' THEN 1 ELSE 0), j
+                                    WHERE edoContactMatch(j, p))
+                WHERE (GROUP SUM 1 IF edoContactMatch(INTEGER k, p)) AND NOT p IS Company;
+            edoCounterpartyId(Partner p) <- (GROUP LAST edoContactGuid(INTEGER j)
                                     ORDER (IF left(edoContactGlobalId(j), 3) = r'2AE' THEN 1 ELSE 0), j
                                     WHERE edoContactMatch(j, p))
                 WHERE (GROUP SUM 1 IF edoContactMatch(INTEGER k, p)) AND NOT p IS Company;
@@ -230,7 +243,7 @@ GROUP edoSgnFio EXTID 'ФИО' : edoSgn;
 FORM edoUpd FORMEXTID 'Файл'
     OBJECTS i = Invoice PANEL
     PROPERTIES fileId = edoFileId(i) EXTID 'ИдФайл' ATTR, formatVersion = r'5.03' EXTID 'ВерсФорм' ATTR,
-               programVersion = r'lsFusion EdoDoki 1.1' EXTID 'ВерсПрог' ATTR
+               programVersion = r'lsFusion EdoDoki 1.4' EXTID 'ВерсПрог' ATTR
 
     PROPERTIES IN edoDoc
                knd = r'1115131' EXTID 'КНД' ATTR, function = r'ДОП' EXTID 'Функция' ATTR,
@@ -342,7 +355,10 @@ edoSendDraft 'Загрузить в Доки черновиком' (Invoice i) {
     APPLY;
     IF canceled() THEN RETURN;
     IF edoError(i) THEN {
-        MESSAGE edoError(i);
+        IF customer(i) AND NOT edoId(customer(i)) AND edoId(company(i)) AND edoToken() AND edoAbonentId() THEN
+            edoOfferInvite(customer(i));
+        ELSE
+            MESSAGE edoError(i);
         RETURN;
     }
     IF edoDraftId(i) THEN {
@@ -390,6 +406,799 @@ DESIGN invoice {
             MOVE PROPERTY(edoDraftId(i));
             MOVE PROPERTY(edoDraftDateTime(i));
         }
+    }
+}
+
+// ---------- УКД по возврату покупателя (формат ФНС 5.02, КНД 1115133, функция ДИС/КСЧФДИС) ----------
+// Возврат — документ «Поступление» с типом-возвратом, строки которого ссылаются на строки исходной реализации.
+// «До» — строка реализации за вычетом прежних возвратов, «после» — ещё и за вычетом этого возврата.
+// Ограничение: в одном возврате — строки одной реализации; меняется только количество (цена та же).
+
+edoOgrnipDate 'Дата ОГРНИП' = DATA DATE (Partner);
+
+edoUkdGuid 'GUID файла УКД' = DATA STRING[36] (Bill);
+edoUkdDraftId 'Черновик УКД в Доки' = DATA STRING[36] (Bill) CHARWIDTH 12;
+edoUkdDraftDateTime 'УКД загружен в Доки' = DATA DATETIME (Bill);
+
+edoUkdInvoice (Bill b) = GROUP MAX invoice(invoiceLine(BillLine l)) IF bill(l) = b;
+edoUkdInvoiceCount (Bill b) = GROUP SUM 1 IF Invoice i IS Invoice AND
+    (GROUP SUM 1 IF bill(BillLine l) = b AND invoice(invoiceLine(l)) = i);
+edoUkdSeller (Bill b) = company(edoUkdInvoice(b));
+edoUkdBuyer (Bill b) = customer(edoUkdInvoice(b));
+
+edoUkdReturned (InvoiceLine il, Bill b) = GROUP SUM quantity(BillLine l) IF bill(l) = b AND invoiceLine(l) = il;
+edoUkdPrevReturned (InvoiceLine il, Bill b) = GROUP SUM quantity(BillLine l) IF invoiceLine(l) = il AND
+    active(bill(l)) AND dateTime(bill(l)) < dateTime(b) AND b IS Bill;
+edoUkdQtyBefore (InvoiceLine il, Bill b) = quantity(il) (-) edoUkdPrevReturned(il, b) IF edoUkdReturned(il, b);
+edoUkdQtyAfter (InvoiceLine il, Bill b) = OVERRIDE (edoUkdQtyBefore(il, b) (-) edoUkdReturned(il, b)), 0.0 IF edoUkdReturned(il, b);
+
+edoUkdShare (InvoiceLine il, NUMERIC[16,3] q) = NUMERIC[16,2](NUMERIC[16,2](amount(il)) * q / quantity(il));
+edoUkdNetShare (InvoiceLine il, NUMERIC[16,3] q) = NUMERIC[16,2](NUMERIC[16,2](edoNet(il)) * q / quantity(il));
+
+edoUkdAmountBefore (InvoiceLine il, Bill b) = edoUkdShare(il, edoUkdQtyBefore(il, b));
+edoUkdAmountAfter (InvoiceLine il, Bill b) = OVERRIDE edoUkdShare(il, edoUkdQtyAfter(il, b)), 0.0 IF edoUkdReturned(il, b);
+edoUkdNetBefore (InvoiceLine il, Bill b) = edoUkdNetShare(il, edoUkdQtyBefore(il, b));
+edoUkdNetAfter (InvoiceLine il, Bill b) = OVERRIDE edoUkdNetShare(il, edoUkdQtyAfter(il, b)), 0.0 IF edoUkdReturned(il, b);
+edoUkdTaxBefore (InvoiceLine il, Bill b) = edoUkdAmountBefore(il, b) (-) edoUkdNetBefore(il, b) IF edoTax(il);
+edoUkdTaxAfter (InvoiceLine il, Bill b) = OVERRIDE (edoUkdAmountAfter(il, b) (-) edoUkdNetAfter(il, b)), 0.0 IF edoTax(il) AND edoUkdReturned(il, b);
+edoUkdAmountDec (InvoiceLine il, Bill b) = edoUkdAmountBefore(il, b) (-) edoUkdAmountAfter(il, b);
+edoUkdNetDec (InvoiceLine il, Bill b) = edoUkdNetBefore(il, b) (-) edoUkdNetAfter(il, b);
+edoUkdTaxDec (InvoiceLine il, Bill b) = edoUkdTaxBefore(il, b) (-) edoUkdTaxAfter(il, b);
+
+edoUkdHasTax (Bill b) = GROUP SUM 1 IF edoUkdReturned(InvoiceLine il, b) AND edoTax(il);
+edoUkdAmountDec (Bill b) = GROUP SUM edoUkdAmountDec(InvoiceLine il, b);
+edoUkdNetDec (Bill b) = GROUP SUM edoUkdNetDec(InvoiceLine il, b);
+edoUkdTaxDec (Bill b) = GROUP SUM edoUkdTaxDec(InvoiceLine il, b);
+edoUkdLineNo (InvoiceLine il, Bill b) = PARTITION SUM 1 IF edoUkdReturned(il, b) ORDER index(il), il BY b;
+
+edoUkdFileId (Bill b) = r'ON_NKORSCHFDOPPR_' + edoId(edoUkdBuyer(b)) + r'_' + edoId(edoUkdSeller(b)) + r'_' +
+                        edoDateCompact(date(b)) + r'_' + edoUkdGuid(b) + r'_0_0_0_0_0_00';
+
+edoUkdDocName (Bill b) = IF edoUkdHasTax(b)
+    THEN 'Корректировочный счет-фактура и документ об изменении стоимости отгруженных товаров (выполненных работ, оказанных услуг), переданных имущественных прав'
+    ELSE 'Документ об изменении стоимости отгруженных товаров (выполненных работ, оказанных услуг), переданных имущественных прав';
+
+GROUP ukDoc EXTID 'Документ';
+GROUP ukInv EXTID 'СвКСчФ' : ukDoc;
+GROUP ukSchf EXTID 'СчФ' : ukInv;
+
+GROUP ukSel EXTID 'СвПрод' : ukInv;
+GROUP ukSelId EXTID 'ИдСв' : ukSel;
+GROUP ukSelIp EXTID 'СвИП' : ukSelId;
+GROUP ukSelFio EXTID 'ФИО' : ukSelIp;
+GROUP ukSelUl EXTID 'СвЮЛУч' : ukSelId;
+GROUP ukSelAdr EXTID 'Адрес' : ukSel;
+GROUP ukSelAdrInf EXTID 'АдрИнф' : ukSelAdr;
+
+GROUP ukBuy EXTID 'СвПокуп' : ukInv;
+GROUP ukBuyId EXTID 'ИдСв' : ukBuy;
+GROUP ukBuyIp EXTID 'СвИП' : ukBuyId;
+GROUP ukBuyFio EXTID 'ФИО' : ukBuyIp;
+GROUP ukBuyUl EXTID 'СвЮЛУч' : ukBuyId;
+GROUP ukBuyAdr EXTID 'Адрес' : ukBuy;
+GROUP ukBuyAdrInf EXTID 'АдрИнф' : ukBuyAdr;
+
+GROUP ukCur EXTID 'ДенИзм' : ukInv;
+
+GROUP ukTab EXTID 'ТаблКСчФ' : ukDoc;
+GROUP ukLineNet EXTID 'СтТовБезНДС';
+GROUP ukLineTaxBefore EXTID 'СумНалДо';
+GROUP ukLineTaxAfter EXTID 'СумНалПосле';
+GROUP ukLineTaxDiff EXTID 'СумНалРазн';
+GROUP ukLineAmount EXTID 'СтТовУчНал';
+GROUP ukLineDop EXTID 'ДопСведТов';
+GROUP ukTotDec EXTID 'ВсегоУм' : ukTab;
+GROUP ukTotDecTax EXTID 'СумНалВсего' : ukTotDec;
+
+GROUP ukFhj EXTID 'СодФХЖ3' : ukDoc;
+GROUP ukShipDoc EXTID 'ПередатДокум' : ukFhj;
+GROUP ukBaseDoc EXTID 'ДокумОснКор' : ukFhj;
+
+GROUP ukSgn EXTID 'Подписант' : ukDoc;
+GROUP ukSgnFio EXTID 'ФИО' : ukSgn;
+
+FORM edoUkd FORMEXTID 'Файл'
+    OBJECTS b = Bill PANEL
+    PROPERTIES fileId = edoUkdFileId(b) EXTID 'ИдФайл' ATTR, formatVersion = r'5.02' EXTID 'ВерсФорм' ATTR,
+               programVersion = r'lsFusion EdoDoki 1.4' EXTID 'ВерсПрог' ATTR
+
+    PROPERTIES IN ukDoc
+               knd = r'1115133' EXTID 'КНД' ATTR,
+               function = (IF edoUkdHasTax(b) THEN r'КСЧФДИС' ELSE r'ДИС') EXTID 'Функция' ATTR,
+               factName = edoUkdDocName(b) EXTID 'ПоФактХЖ' ATTR,
+               docName = edoUkdDocName(b) EXTID 'НаимДокОпр' ATTR,
+               infoDate = edoDate(currentDate()) EXTID 'ДатаИнфПр' ATTR,
+               infoTime = edoTime(currentDateTime()) EXTID 'ВремИнфПр' ATTR,
+               subject = (CONCAT ', ', (OVERRIDE fullName(edoUkdSeller(b)), name(edoUkdSeller(b))), 'ИНН ' + inn(edoUkdSeller(b))) EXTID 'НаимЭконСубОформ' ATTR
+
+    PROPERTIES IN ukInv number = number(b) EXTID 'НомерДок' ATTR, date = edoDate(date(b)) EXTID 'ДатаДок' ATTR
+    PROPERTIES IN ukSchf invNumber = number(edoUkdInvoice(b)) EXTID 'НомерСчФ' ATTR,
+               invDate = edoDate(date(edoUkdInvoice(b))) EXTID 'ДатаСчФ' ATTR
+
+    PROPERTIES IN ukSelIp selInnFl = edoInnFl(edoUkdSeller(b)) EXTID 'ИННФЛ' ATTR, selOgrnip = edoOgrnip(edoUkdSeller(b)) EXTID 'ОГРНИП' ATTR,
+               selOgrnipDate = (edoDate(edoOgrnipDate(edoUkdSeller(b))) IF edoIsIp(edoUkdSeller(b))) EXTID 'ДатаОГРНИП' ATTR
+    PROPERTIES IN ukSelFio selLast = edoLastName(edoUkdSeller(b)) EXTID 'Фамилия' ATTR, selFirst = edoFirstName(edoUkdSeller(b)) EXTID 'Имя' ATTR,
+               selMiddle = edoMiddleName(edoUkdSeller(b)) EXTID 'Отчество' ATTR
+    PROPERTIES IN ukSelUl selOrg = edoOrgName(edoUkdSeller(b)) EXTID 'НаимОрг' ATTR, selInnUl = edoInnUl(edoUkdSeller(b)) EXTID 'ИННЮЛ' ATTR,
+               selKpp = edoKpp(edoUkdSeller(b)) EXTID 'КПП' ATTR
+    PROPERTIES IN ukSelAdrInf selCountry = (r'643' IF address(edoUkdSeller(b))) EXTID 'КодСтр' ATTR,
+               selCountryName = ('Россия' IF address(edoUkdSeller(b))) EXTID 'НаимСтран' ATTR,
+               selAddress = address(edoUkdSeller(b)) EXTID 'АдрТекст' ATTR
+
+    PROPERTIES IN ukBuyIp buyInnFl = edoInnFl(edoUkdBuyer(b)) EXTID 'ИННФЛ' ATTR, buyOgrnip = edoOgrnip(edoUkdBuyer(b)) EXTID 'ОГРНИП' ATTR,
+               buyOgrnipDate = (edoDate(edoOgrnipDate(edoUkdBuyer(b))) IF edoIsIp(edoUkdBuyer(b))) EXTID 'ДатаОГРНИП' ATTR
+    PROPERTIES IN ukBuyFio buyLast = edoLastName(edoUkdBuyer(b)) EXTID 'Фамилия' ATTR, buyFirst = edoFirstName(edoUkdBuyer(b)) EXTID 'Имя' ATTR,
+               buyMiddle = edoMiddleName(edoUkdBuyer(b)) EXTID 'Отчество' ATTR
+    PROPERTIES IN ukBuyUl buyOrg = edoOrgName(edoUkdBuyer(b)) EXTID 'НаимОрг' ATTR, buyInnUl = edoInnUl(edoUkdBuyer(b)) EXTID 'ИННЮЛ' ATTR,
+               buyKpp = edoKpp(edoUkdBuyer(b)) EXTID 'КПП' ATTR
+    PROPERTIES IN ukBuyAdrInf buyCountry = (r'643' IF address(edoUkdBuyer(b))) EXTID 'КодСтр' ATTR,
+               buyCountryName = ('Россия' IF address(edoUkdBuyer(b))) EXTID 'НаимСтран' ATTR,
+               buyAddress = address(edoUkdBuyer(b)) EXTID 'АдрТекст' ATTR
+
+    PROPERTIES IN ukCur currencyCode = r'643' EXTID 'КодОКВ' ATTR, currencyName = 'Российский рубль' EXTID 'НаимОКВ' ATTR
+
+    OBJECTS l = InvoiceLine EXTID 'СведТов' IN ukTab
+    PROPERTIES lineNo = edoUkdLineNo(l, b) EXTID 'НомСтр' ATTR, lineIndex = index(l) EXTID 'ПорНомТовВСЧФ' ATTR,
+               lineName = nameItem(l) EXTID 'НаимТов' ATTR,
+               lineOkei = (OVERRIDE legalCodeUom(l), r'796') EXTID 'ОКЕИ_Тов' ATTR, lineUom = namePrintUom(l) EXTID 'НаимЕдИзм' ATTR,
+               lineQtyBefore = edoUkdQtyBefore(l, b) EXTID 'КолТовДо' ATTR, lineQtyAfter = edoUkdQtyAfter(l, b) EXTID 'КолТовПосле' ATTR,
+               linePriceBefore = NUMERIC[16,2](NUMERIC[16,2](edoNet(l)) / quantity(l)) EXTID 'ЦенаТовДо' ATTR,
+               linePriceAfter = NUMERIC[16,2](NUMERIC[16,2](edoNet(l)) / quantity(l)) EXTID 'ЦенаТовПосле' ATTR,
+               lineRate = (IF edoTax(l) THEN STRING[10](INTEGER(taxPercent(l))) + '%' ELSE 'без НДС') EXTID 'НалСт' ATTR
+    PROPERTIES IN ukLineNet lineNetBefore = edoUkdNetBefore(l, b) EXTID 'СтоимДоИзм' ATTR,
+               lineNetAfter = edoUkdNetAfter(l, b) EXTID 'СтоимПослеИзм' ATTR,
+               lineNetDec = edoUkdNetDec(l, b) EXTID 'СтоимУм' ATTR
+    PROPERTIES IN ukLineTaxBefore lineTaxBefore = edoUkdTaxBefore(l, b) EXTID 'СумНДС',
+               lineNoTaxBefore = ('без НДС' IF NOT edoTax(l)) EXTID 'БезНДС'
+    PROPERTIES IN ukLineTaxAfter lineTaxAfter = edoUkdTaxAfter(l, b) EXTID 'СумНДС',
+               lineNoTaxAfter = ('без НДС' IF NOT edoTax(l)) EXTID 'БезНДС'
+    PROPERTIES IN ukLineTaxDiff lineTaxDec = edoUkdTaxDec(l, b) EXTID 'СумУм'
+    PROPERTIES IN ukLineAmount lineAmountBefore = edoUkdAmountBefore(l, b) EXTID 'СтоимДоИзм' ATTR,
+               lineAmountAfter = edoUkdAmountAfter(l, b) EXTID 'СтоимПослеИзм' ATTR,
+               lineAmountDec = edoUkdAmountDec(l, b) EXTID 'СтоимУм' ATTR
+    PROPERTIES IN ukLineDop lineKind = (r'1' IF l IS InvoiceLine) EXTID 'ПрТовРаб' ATTR,
+               lineCode = (OVERRIDE reference(item(l)), idItem(l)) EXTID 'КодТов' ATTR
+    FILTERS edoUkdReturned(l, b)
+
+    PROPERTIES IN ukTotDec totNetDec = edoUkdNetDec(b) EXTID 'СтТовБезНДСВсего' ATTR,
+               totAmountDec = edoUkdAmountDec(b) EXTID 'СтТовУчНалВсего' ATTR
+    PROPERTIES IN ukTotDecTax totTaxDec = edoUkdTaxDec(b) EXTID 'СумНДС',
+               totNoTaxDec = ('без НДС' IF NOT edoUkdHasTax(b)) EXTID 'БезНДС'
+
+    // СодОпер: 1 — предлагаю изменить стоимость (нужно согласие покупателя), 2 — уведомляю об изменении стоимости
+    PROPERTIES IN ukFhj operation = r'1' EXTID 'СодОпер' ATTR, operationNote = 'Возврат товара' EXTID 'УточСодОпер' ATTR
+    PROPERTIES IN ukShipDoc shipDocName = 'Универсальный передаточный документ' EXTID 'РеквНаимДок' ATTR,
+               shipDocNumber = number(edoUkdInvoice(b)) EXTID 'РеквНомерДок' ATTR,
+               shipDocDate = edoDate(date(edoUkdInvoice(b))) EXTID 'РеквДатаДок' ATTR
+    PROPERTIES IN ukBaseDoc baseDocName = 'Возврат товара' EXTID 'РеквНаимДок' ATTR,
+               baseDocNumber = number(b) EXTID 'РеквНомерДок' ATTR,
+               baseDocDate = edoDate(date(b)) EXTID 'РеквДатаДок' ATTR
+
+    PROPERTIES IN ukSgn signerPosition = edoSignerPositionOf(edoUkdSeller(b)) EXTID 'Должн' ATTR, signerAuthority = r'1' EXTID 'СпосПодтПолном' ATTR
+    PROPERTIES IN ukSgnFio sgnLast = edoFioPart(edoSignerFio(edoUkdSeller(b)), 1) EXTID 'Фамилия' ATTR,
+               sgnFirst = edoFioPart(edoSignerFio(edoUkdSeller(b)), 2) EXTID 'Имя' ATTR,
+               sgnMiddle = edoFioRest(edoSignerFio(edoUkdSeller(b))) EXTID 'Отчество' ATTR
+;
+
+edoUkdFile = DATA LOCAL FILE ();
+
+edoMakeUkd (Bill b) {
+    IF NOT edoUkdGuid(b) THEN {
+        generateUUID();
+        edoUkdGuid(b) <- generatedUUID();
+    }
+    EXPORT edoUkd OBJECTS b = b XML CHARSET 'windows-1251' TO edoUkdFile;
+}
+
+edoUkdError 'Что мешает отправке УКД' (Bill b) = CASE
+    WHEN NOT edoToken() OR NOT edoAbonentId() THEN 'Не настроено подключение к Доки (Настройки, вкладка «ЭДО (Доки)»)'
+    WHEN NOT edoUkdInvoice(b) THEN 'Строки возврата не связаны со строками реализации: создайте возврат из реализации'
+    WHEN edoUkdInvoiceCount(b) > 1 THEN 'В возврате строки нескольких реализаций: УКД формируется по одной реализации'
+    WHEN NOT edoId(edoUkdSeller(b)) THEN 'У компании не заполнен ИдЭДО: загрузите ИдЭДО из Доки в настройках'
+    WHEN NOT edoId(edoUkdBuyer(b)) THEN 'У покупателя «' + name(edoUkdBuyer(b)) + '» нет ИдЭДО'
+    WHEN edoIsIp(edoUkdSeller(b)) AND NOT edoOgrnipDate(edoUkdSeller(b)) THEN 'Заполните «Дата ОГРНИП» в карточке компании «' + name(edoUkdSeller(b)) + '»'
+    WHEN edoIsIp(edoUkdBuyer(b)) AND NOT edoOgrnipDate(edoUkdBuyer(b)) THEN 'Заполните «Дата ОГРНИП» в карточке покупателя «' + name(edoUkdBuyer(b)) + '»'
+    WHEN edoIsIp(edoUkdSeller(b)) AND NOT edoOgrnip(edoUkdSeller(b)) THEN 'Заполните ОГРНИП компании «' + name(edoUkdSeller(b)) + '»'
+    WHEN edoIsIp(edoUkdBuyer(b)) AND NOT edoOgrnip(edoUkdBuyer(b)) THEN 'Заполните ОГРНИП покупателя «' + name(edoUkdBuyer(b)) + '»';
+
+edoShowUkd 'XML УКД' (Bill b) {
+    edoMakeUkd(b);
+    open(edoUkdFile(), edoUkdFileId(b));
+}
+
+edoSendUkd 'Загрузить УКД в Доки черновиком' (Bill b) {
+    APPLY;
+    IF canceled() THEN RETURN;
+    IF edoUkdError(b) THEN {
+        MESSAGE edoUkdError(b);
+        RETURN;
+    }
+    IF edoUkdDraftId(b) THEN {
+        ASK 'УКД по этому возврату уже загружался в Доки (черновик ' + edoUkdDraftId(b) + '). Загрузить ещё раз?' DO { } ELSE RETURN;
+    }
+    NEWSESSION {
+        edoMakeUkd(b);
+        LOCAL result = FILE ();
+        edoSetHeaders();
+        edoHeaders(r'Content-Type') <- r'multipart/form-data';
+        TRY {
+            EXTERNAL HTTP POST edoApiUrl() + r'/api/v3/drafts'
+                BODYPARAMNAMES r'AbonentId', r'DocumentFile;' + edoUkdFileId(b) + r'.xml'
+                HEADERS edoHeaders
+                PARAMS edoAbonentId(), edoUkdFile()
+                TO result;
+        } CATCH {
+            MESSAGE 'Доки не приняли УКД: ' + messageCaughtException();
+            RETURN;
+        }
+        IMPORT JSON FROM result() TO() edoDraftResult = draftDocumentId, edoDraftMessage = message, edoDraftChanges = changes;
+        IF NOT edoDraftResult() THEN {
+            MESSAGE 'Доки не приняли УКД: ' + (OVERRIDE edoDraftMessage(), 'нет ответа');
+            RETURN;
+        }
+        edoUkdDraftId(b) <- edoDraftResult();
+        edoUkdDraftDateTime(b) <- currentDateTime();
+        APPLY;
+        MESSAGE 'УКД загружен в Доки черновиком. Откройте Доки, раздел «Черновики», проверьте, подпишите и отправьте.' +
+                (OVERRIDE '\nДоки изменили в документе: ' + edoDraftChanges(), '');
+    }
+}
+
+EXTEND FORM bill
+    PROPERTIES(b) READONLY edoUkdError SHOWIF isCreditNote(b)
+    PROPERTIES(b) edoSendUkd SHOWIF isCreditNote(b), edoShowUkd SHOWIF isCreditNote(b)
+    PROPERTIES(b) READONLY edoUkdDraftId SHOWIF isCreditNote(b), edoUkdDraftDateTime SHOWIF isCreditNote(b)
+;
+
+DESIGN bill {
+    details {
+        NEW edoDoki {
+            caption = 'ЭДО (Доки)';
+            MOVE PROPERTY(edoSendUkd(b));
+            MOVE PROPERTY(edoShowUkd(b));
+            MOVE PROPERTY(edoUkdError(b));
+            MOVE PROPERTY(edoUkdDraftId(b));
+            MOVE PROPERTY(edoUkdDraftDateTime(b));
+        }
+    }
+}
+
+EXTEND FORM partner
+    PROPERTIES(p) edoOgrnipDate
+;
+
+DESIGN partner {
+    legalInfoOptions {
+        MOVE PROPERTY(edoOgrnipDate(p));
+    }
+}
+
+// ---------- документы ЭДО и статусы в Доки ----------
+// Исходящие документообороты загружаются целиком из GET /api/v2/docflows/outgoing (только чтение) в класс EdoDocflow
+// и привязываются к реализациям: по id черновика (primaryDocumentId = ID черновика в Доки) или по ИНН покупателя,
+// номеру и дате из названия («УПД № 123 от 01.02.2026»; номер сравнивается и целиком, и без префикса и ведущих нулей —
+// так нумерует документы 1С). Статус привязанного документооборота переносится в реализацию.
+// Черновики, ещё не отправленные из Доки, читаются по одному: GET /api/v1/drafts/{id}.
+
+edoDocflowId 'Документооборот в Доки' = DATA STRING[36] (Invoice) CHARWIDTH 12;
+edoStatus 'Код статуса в Доки' = DATA STRING[50] (Invoice) CHARWIDTH 15;
+edoStatusDateTime 'Статус обновлён' = DATA DATETIME (Invoice);
+edoStatusError 'Ошибка' = DATA STRING[500] (Invoice) CHARWIDTH 40;
+
+// счёт на оплату (PDF) — неформализованный документ, отдельно от УПД
+edoPaymentDraftId 'Черновик счёта в Доки' = DATA STRING[36] (Invoice) CHARWIDTH 12;
+edoPaymentDraftDateTime 'Счёт загружен в Доки' = DATA DATETIME (Invoice);
+edoPaymentDocflowId 'Документооборот счёта в Доки' = DATA STRING[36] (Invoice) CHARWIDTH 12;
+edoPaymentStatus 'Код статуса счёта в Доки' = DATA STRING[50] (Invoice);
+
+// любые файлы, загруженные черновиком покупателю (из реализации) или партнёру
+CLASS EdoFile 'Файл в Доки';
+
+draftId 'Черновик в Доки' = DATA STRING[36] (EdoFile) IN id CHARWIDTH 12;
+fileName 'Файл' = DATA STRING[250] (EdoFile) IN base CHARWIDTH 30;
+dateTime 'Загружен в Доки' = DATA DATETIME (EdoFile);
+partner 'Партнёр' = DATA Partner (EdoFile);
+namePartner 'Партнёр' (EdoFile e) = name(partner(e));
+invoice 'Реализация' = DATA Invoice (EdoFile);
+numberInvoice 'Реализация' (EdoFile e) = number(invoice(e));
+docflowId 'Документооборот в Доки' = DATA STRING[36] (EdoFile);
+status 'Код статуса в Доки' = DATA STRING[50] (EdoFile);
+
+edoStatusText (STRING s) = CASE
+    WHEN s = r'ReadyToSend' THEN 'Черновик, готов к отправке'
+    WHEN s = r'WaitingForSigning' OR s = r'WaitingSignature' THEN 'Черновик, ждёт подписи'
+    WHEN s = r'WaitingForApproval' THEN 'Черновик, на согласовании'
+    WHEN s = r'ApprovalRejected' THEN 'Черновик, согласование отклонено'
+    WHEN s = r'SigningRejected' THEN 'Черновик, подписание отклонено'
+    WHEN s = r'ContainsErrors' THEN 'Черновик с ошибками'
+    WHEN s = r'WithoutRecipient' THEN 'Черновик без получателя'
+    WHEN s = r'SomeContactsRemoved' THEN 'Черновик, получатель удалён'
+    WHEN s = r'ExpectedSending' THEN 'Отправляется'
+    WHEN s = r'Removed' THEN 'Черновик удалён'
+    WHEN s = r'NotFound' THEN 'Черновик не найден в Доки'
+    WHEN s = r'Created' THEN 'Отправлен'
+    WHEN s = r'FailedToSend' THEN 'Ошибка отправки'
+    WHEN s = r'AwaitingRecipientResponse' THEN 'Отправлен, ждёт подписи покупателя'
+    WHEN s = r'WaitingReceiptConfirmation' THEN 'Отправлен, ждёт извещения о получении'
+    WHEN s = r'Signed' THEN 'Подписан покупателем'
+    WHEN s = r'Completed' THEN 'Завершён (подписан покупателем)'
+    WHEN s = r'Rejected' THEN 'Отклонён покупателем'
+    WHEN s = r'Revoked' THEN 'Отозван'
+    WHEN s = r'Cancelled' THEN 'Аннулирован'
+    WHEN s = r'CreatingCancellationProposal' THEN 'Аннулируется'
+    WHEN s = r'ResponseSignatureRequired' THEN 'Ждёт вашей подписи'
+    ELSE STRING[50](s);
+
+edoStatusName 'Статус в Доки' (Invoice i) =
+    (IF edoStatus(i) = r'Created' AND edoStatusError(i) THEN 'Ошибка отправки' ELSE edoStatusText(edoStatus(i))) CHARWIDTH 25;
+
+edoSendingErrorText (STRING s) = CASE
+    WHEN s = r'SendingPrimaryError' THEN 'Ошибка отправки документа'
+    WHEN s = r'CancellationProposalSendingError' THEN 'Ошибка отправки предложения об аннулировании'
+    ELSE STRING[100](s);
+
+// номер и дата документа из названия документооборота
+edoNameNumber (STRING s) = FORMULA STRING[50] 'substring(($1) from \'№\\s*(\\S+)\\s+от\\s\')';
+edoNameDate (STRING s) = FORMULA DATE 'to_date(substring(($1) from \'от\\s+(\\d{2}\\.\\d{2}\\.\\d{4})\'), \'DD.MM.YYYY\')';
+// номер без префикса и ведущих нулей: «ПР-000123» → «123»
+edoShortNumber (STRING s) = FORMULA STRING[50] 'NULLIF(ltrim(substring(($1) from \'([0-9]+)$\'), \'0\'), \'\')';
+// время из API (ISO 8601 в UTC) во время сервера базы
+edoDateTime (STRING s) = FORMULA DATETIME 'CAST((($1)::timestamptz) AS timestamp)';
+
+CLASS EdoDocflow 'Документ ЭДО';
+
+id 'ID документооборота' = DATA STRING[36] (EdoDocflow) IN id CHARWIDTH 12;
+edoDocflow (STRING[36] id) = GROUP AGGR EdoDocflow d BY id(d);
+
+name 'Документ' = DATA STRING[300] (EdoDocflow) IN base CHARWIDTH 30;
+type 'Тип' = DATA STRING[50] (EdoDocflow) CHARWIDTH 10;
+status 'Код статуса' = DATA STRING[50] (EdoDocflow) CHARWIDTH 15;
+sendingError 'Код ошибки' = DATA STRING[100] (EdoDocflow);
+errorMessage 'Текст ошибки' = DATA STRING[500] (EdoDocflow);
+primaryDocumentId 'ID документа' = DATA STRING[36] (EdoDocflow);
+counterpartyName 'Контрагент' = DATA STRING[300] (EdoDocflow) CHARWIDTH 25;
+counterpartyInn 'ИНН контрагента' = DATA STRING[12] (EdoDocflow);
+counterpartyKpp 'КПП контрагента' = DATA STRING[9] (EdoDocflow);
+created 'Создан' = DATA DATETIME (EdoDocflow);
+loaded 'Загружен из Доки' = DATA DATETIME (EdoDocflow);
+direction 'Код направления' = DATA STRING[10] (EdoDocflow);
+incoming (EdoDocflow d) = direction(d) = r'Incoming';
+directionName 'Направление' (EdoDocflow d) = (IF incoming(d) THEN 'Входящий' ELSE 'Исходящий') IF d IS EdoDocflow;
+bill 'Поступление' = DATA Bill (EdoDocflow) INDEXED;
+numberBill 'Поступление' (EdoDocflow d) = number(bill(d));
+invoice 'Реализация' = DATA Invoice (EdoDocflow) INDEXED;
+
+statusName 'Статус' (EdoDocflow d) = (CASE
+    WHEN status(d) = r'Created' AND sendingError(d) THEN 'Ошибка отправки'
+    WHEN incoming(d) AND status(d) = r'Completed' THEN 'Завершён'
+    WHEN incoming(d) AND status(d) = r'Rejected' THEN 'Отклонён'
+    ELSE edoStatusText(status(d))) CHARWIDTH 25;
+errorText 'Ошибка' (EdoDocflow d) = (OVERRIDE errorMessage(d), edoSendingErrorText(sendingError(d))) CHARWIDTH 40;
+numberInvoice 'Реализация' (EdoDocflow d) = number(invoice(d));
+needsAttention (EdoDocflow d) = sendingError(d) OR status(d) = r'Rejected' OR status(d) = r'FailedToSend' OR
+                                status(d) = r'ResponseSignatureRequired' OR
+                                status(d) = r'AwaitingRecipientResponse';
+
+// реализация документооборота: по ID документооборота у реализации или id черновика, иначе по ИНН покупателя, номеру и дате из названия
+edoMatchInvoice (EdoDocflow d) = OVERRIDE
+    (GROUP MAX invoice(EdoFile e) IF docflowId(e) = id(d) OR draftId(e) = primaryDocumentId(d)),
+    (GROUP MAX Invoice i IF edoDocflowId(i) = id(d)),
+    (GROUP MAX Invoice i IF edoPaymentDocflowId(i) = id(d)),
+    (GROUP MAX Invoice i IF edoDraftId(i) = primaryDocumentId(d) OR edoPaymentDraftId(i) = primaryDocumentId(d)),
+    (GROUP MAX Invoice i IF inn(customer(i)) = counterpartyInn(d) AND date(i) = edoNameDate(name(d)) AND
+        (number(i) = edoNameNumber(name(d)) OR replace(number(i), '/', '-') = edoNameNumber(name(d)) OR
+         edoShortNumber(number(i)) = edoNameNumber(name(d))));
+
+// последний по времени документооборот реализации
+// последний по времени документооборот реализации, кроме неформализованных (счёт на оплату, файлы)
+edoLastDocflow (Invoice i) = GROUP LAST EdoDocflow d ORDER created(d), d WHERE invoice(d) = i AND NOT type(d) = r'Informal';
+
+// ответ GET /api/v1/drafts/{id}
+edoDraftStatus = DATA LOCAL STRING[50] ();
+edoRecipientDocflowId = DATA LOCAL STRING[36] (INTEGER);
+
+FORM edoDraft
+    PROPERTIES() edoDraftStatus EXTID 'status'
+    OBJECTS recipients = INTEGER
+    PROPERTIES(recipients) edoRecipientDocflowId EXTID 'docflowId'
+    FILTERS imported(recipients)
+;
+
+// ответ GET /api/v1/docflows/{id}: нужен только текст ошибки отправки
+GROUP edoSendingError EXTID 'sendingError';
+
+edoDocflowStatus = DATA LOCAL STRING[50] ();
+edoDocflowErrorType = DATA LOCAL STRING[100] ();
+edoDocflowErrorMessage = DATA LOCAL TEXT ();
+
+FORM edoDocflow
+    PROPERTIES() edoDocflowStatus EXTID 'status'
+    PROPERTIES() IN edoSendingError edoDocflowErrorType EXTID 'type', edoDocflowErrorMessage EXTID 'message'
+;
+
+// ответ GET /api/v2/docflows/outgoing
+edoOutgoingId = DATA LOCAL STRING[36] (INTEGER);
+edoOutgoingName = DATA LOCAL STRING[300] (INTEGER);
+edoOutgoingType = DATA LOCAL STRING[50] (INTEGER);
+edoOutgoingStatus = DATA LOCAL STRING[50] (INTEGER);
+edoOutgoingError = DATA LOCAL STRING[100] (INTEGER);
+edoOutgoingPrimaryId = DATA LOCAL STRING[36] (INTEGER);
+edoOutgoingCreated = DATA LOCAL STRING[30] (INTEGER);
+edoOutgoingInn = DATA LOCAL STRING[12] (INTEGER);
+edoOutgoingKpp = DATA LOCAL STRING[9] (INTEGER);
+edoOutgoingCounterparty = DATA LOCAL STRING[300] (INTEGER);
+
+FORM edoOutgoing
+    OBJECTS data = INTEGER
+    PROPERTIES(data) edoOutgoingId EXTID 'id', edoOutgoingName EXTID 'name', edoOutgoingType EXTID 'type',
+                     edoOutgoingStatus EXTID 'status', edoOutgoingError EXTID 'sendingError',
+                     edoOutgoingPrimaryId EXTID 'primaryDocumentId', edoOutgoingCreated EXTID 'creationDate'
+    PROPERTIES(data) IN edoCounterparty edoOutgoingInn EXTID 'inn', edoOutgoingKpp EXTID 'kpp',
+                                        edoOutgoingCounterparty EXTID 'name'
+    FILTERS imported(data)
+;
+
+edoOutgoingRow (EdoDocflow d) = GROUP MAX INTEGER j IF edoOutgoingId(j) = id(d);
+
+// поступление входящего документооборота: поставщик по ИНН, номер (свой или поставщика) и дата из названия
+edoMatchBill (EdoDocflow d) = GROUP MAX Bill b IF inn(vendor(b)) = counterpartyInn(d) AND date(b) = edoNameDate(name(d)) AND
+    (number(b) = edoNameNumber(name(d)) OR vendorReference(b) = edoNameNumber(name(d)) OR
+     edoShortNumber(number(b)) = edoNameNumber(name(d)));
+
+// все документообороты направления (outgoing / incoming), по 100 за запрос; формат ответа у них один
+edoLoadDocflows (STRING kind) {
+    LOCAL result = FILE ();
+    LOCAL offset = INTEGER ();
+    LOCAL page = INTEGER ();
+    offset() <- 0;
+    page() <- 100;
+    WHILE page() = 100 DO {
+        edoSetHeaders();
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v2/docflows/' + kind + r'?count=100&offset=' + offset()
+            HEADERS edoHeaders TO result;
+        IMPORT edoOutgoing JSON FROM result();
+        page() <- OVERRIDE (GROUP SUM 1 IF imported(INTEGER j)), 0;
+
+        FOR [GROUP SUM 1 IF imported(INTEGER j) BY edoOutgoingId(j)](STRING[36] newId) AND NOT edoDocflow(newId)
+            NEW d = EdoDocflow DO
+            id(d) <- newId;
+
+        name(EdoDocflow d) <- edoOutgoingName(edoOutgoingRow(d)) WHERE edoOutgoingRow(d);
+        type(EdoDocflow d) <- edoOutgoingType(edoOutgoingRow(d)) WHERE edoOutgoingRow(d);
+        status(EdoDocflow d) <- edoOutgoingStatus(edoOutgoingRow(d)) WHERE edoOutgoingRow(d);
+        errorMessage(EdoDocflow d) <- NULL WHERE edoOutgoingRow(d) AND NOT sendingError(d) = edoOutgoingError(edoOutgoingRow(d));
+        sendingError(EdoDocflow d) <- edoOutgoingError(edoOutgoingRow(d)) WHERE edoOutgoingRow(d);
+        primaryDocumentId(EdoDocflow d) <- edoOutgoingPrimaryId(edoOutgoingRow(d)) WHERE edoOutgoingRow(d);
+        counterpartyName(EdoDocflow d) <- edoOutgoingCounterparty(edoOutgoingRow(d)) WHERE edoOutgoingRow(d);
+        counterpartyInn(EdoDocflow d) <- edoOutgoingInn(edoOutgoingRow(d)) WHERE edoOutgoingRow(d);
+        counterpartyKpp(EdoDocflow d) <- edoOutgoingKpp(edoOutgoingRow(d)) WHERE edoOutgoingRow(d);
+        created(EdoDocflow d) <- edoDateTime(edoOutgoingCreated(edoOutgoingRow(d))) WHERE edoOutgoingRow(d);
+        loaded(EdoDocflow d) <- currentDateTime() WHERE edoOutgoingRow(d);
+        direction(EdoDocflow d) <- (IF kind = r'incoming' THEN r'Incoming' ELSE r'Outgoing') WHERE edoOutgoingRow(d);
+
+        offset() <- offset() + page();
+    }
+}
+
+// текст ошибки отправки есть только в карточке документооборота
+edoReadError (EdoDocflow d) {
+    LOCAL result = FILE ();
+    edoSetHeaders();
+    TRY {
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/docflows/' + id(d) HEADERS edoHeaders TO result;
+        IMPORT edoDocflow JSON FROM result();
+        errorMessage(d) <- STRING[500](edoDocflowErrorMessage());
+    } CATCH {
+        errorMessage(d) <- STRING[500]('Не удалось прочитать ошибку: ' + messageCaughtException());
+    }
+}
+
+edoReadDraft (Invoice i) {
+    LOCAL result = FILE ();
+    edoSetHeaders();
+    TRY {
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/drafts/' + edoDraftId(i) HEADERS edoHeaders TO result;
+        IMPORT edoDraft JSON FROM result();
+        edoStatus(i) <- edoDraftStatus();
+        edoDocflowId(i) <- GROUP MAX edoRecipientDocflowId(INTEGER r);
+        edoStatusError(i) <- NULL;
+    } CATCH {
+        IF statusHttp() = 404 THEN {
+            edoStatus(i) <- r'NotFound';
+            edoStatusError(i) <- NULL;
+        } ELSE
+            edoStatusError(i) <- STRING[500](messageCaughtException());
+    }
+    edoStatusDateTime(i) <- currentDateTime();
+}
+
+edoReadPaymentDraft (Invoice i) {
+    LOCAL result = FILE ();
+    edoSetHeaders();
+    TRY {
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/drafts/' + edoPaymentDraftId(i) HEADERS edoHeaders TO result;
+        IMPORT edoDraft JSON FROM result();
+        edoPaymentStatus(i) <- edoDraftStatus();
+        edoPaymentDocflowId(i) <- GROUP MAX edoRecipientDocflowId(INTEGER r);
+    } CATCH {
+        IF statusHttp() = 404 THEN
+            edoPaymentStatus(i) <- r'NotFound';
+    }
+}
+
+edoPaymentStatusName 'Счёт в Доки' (Invoice i) = (OVERRIDE statusName(edoDocflow(edoPaymentDocflowId(i))),
+                                                 edoStatusText(edoPaymentStatus(i))) CHARWIDTH 25;
+
+// ---------- неформализованные документы черновиком: POST /api/v3/drafts с адресатом RecipientIds ----------
+
+edoInformalResult = DATA LOCAL NESTED STRING[36] ();
+
+// загружает файл в Доки черновиком для партнёра; ID черновика — в edoInformalResult()
+edoUploadInformal (Partner p, FILE f, STRING fileName) {
+    edoInformalResult() <- NULL;
+    IF NOT edoToken() OR NOT edoAbonentId() THEN {
+        MESSAGE 'Не настроено подключение к Доки (Настройки, вкладка «ЭДО (Доки)»)';
+        RETURN;
+    }
+    IF NOT edoCounterpartyId(p) THEN
+        edoLoadContacts();
+    IF NOT edoCounterpartyId(p) THEN {
+        edoOfferInvite(p);
+        RETURN;
+    }
+    LOCAL result = FILE ();
+    edoSetHeaders();
+    edoHeaders(r'Content-Type') <- r'multipart/form-data';
+    TRY {
+        EXTERNAL HTTP POST edoApiUrl() + r'/api/v3/drafts'
+            BODYPARAMNAMES r'AbonentId', r'DocumentFile;' + fileName, r'RecipientIds', r'ResponseSignatureRequired'
+            HEADERS edoHeaders
+            PARAMS edoAbonentId(), f, edoCounterpartyId(p), r'false'
+            TO result;
+    } CATCH {
+        MESSAGE 'Доки не приняли файл: ' + messageCaughtException();
+        RETURN;
+    }
+    IMPORT JSON FROM result() TO() edoDraftResult = draftDocumentId, edoDraftMessage = message;
+    IF NOT edoDraftResult() THEN {
+        MESSAGE 'Доки не приняли файл: ' + (OVERRIDE edoDraftMessage(), 'нет ответа');
+        RETURN;
+    }
+    edoInformalResult() <- edoDraftResult();
+}
+
+// имя файла латиницей без пробелов: платформа передаёт имя в multipart percent-кодированным (и пробелы тоже), Доки показывают его так
+edoTranslit (STRING s) = FORMULA TEXT 'regexp_replace(translate(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(($1), \'Ж\', \'Zh\'), \'ж\', \'zh\'), \'Х\', \'Kh\'), \'х\', \'kh\'), \'Ц\', \'Ts\'), \'ц\', \'ts\'), \'Ч\', \'Ch\'), \'ч\', \'ch\'), \'Ш\', \'Sh\'), \'ш\', \'sh\'), \'Щ\', \'Sch\'), \'щ\', \'sch\'), \'Ю\', \'Yu\'), \'ю\', \'yu\'), \'Я\', \'Ya\'), \'я\', \'ya\'), \'№\', \'N\'), \'/\', \'-\'), \'АБВГДЕЁЗИЙКЛМНОПРСТУФЫЭабвгдеёзийклмнопрстуфыэЪъЬь\', \'ABVGDEEZIYKLMNOPRSTUFYEabvgdeeziyklmnoprstufye\'), \'[^A-Za-z0-9._-]+\', \'_\', \'g\')';
+
+// печатная форма счёта на оплату: из настроек, иначе стандартная InvoicePaymentRu.jrxml
+edoPaymentTemplateSetting = DATA InvoiceTemplate ();
+nameEdoPaymentTemplate 'Шаблон счёта на оплату для Доки' () = name(edoPaymentTemplateSetting());
+edoPaymentTemplate () = OVERRIDE edoPaymentTemplateSetting(),
+                                 (GROUP MAX InvoiceTemplate t IF template(t) = r'InvoicePaymentRu.jrxml');
+
+edoSendPayment 'Загрузить счёт на оплату в Доки черновиком' (Invoice i) {
+    APPLY;
+    IF canceled() THEN RETURN;
+    IF NOT customer(i) THEN {
+        MESSAGE 'В счёте не указан покупатель';
+        RETURN;
+    }
+    IF NOT edoPaymentTemplate() THEN {
+        MESSAGE 'Не найден шаблон печати счёта на оплату: выберите его в настройках, вкладка «ЭДО (Доки)»';
+        RETURN;
+    }
+    IF edoPaymentDraftId(i) THEN {
+        ASK 'Счёт на оплату уже загружался в Доки (черновик ' + edoPaymentDraftId(i) + '). Загрузить ещё раз?' DO { } ELSE RETURN;
+    }
+    LOCAL pdf = FILE ();
+    invoiceTemplate() <- edoPaymentTemplate();
+    PRINT printInvoice OBJECTS o = i PDF TO pdf;
+    edoUploadInformal(customer(i), pdf(), edoTranslit('Schet na oplatu N ' + number(i) + ' ot ' + edoDate(date(i))) + '.pdf');
+    IF edoInformalResult() THEN NEWSESSION {
+        edoPaymentDraftId(i) <- edoInformalResult();
+        edoPaymentDraftDateTime(i) <- currentDateTime();
+        edoPaymentDocflowId(i) <- NULL;
+        edoPaymentStatus(i) <- NULL;
+        APPLY;
+        MESSAGE 'Счёт на оплату загружен в Доки черновиком. Откройте Доки, раздел «Черновики», проверьте, подпишите и отправьте.';
+    }
+}
+
+edoReadFileDraft (EdoFile e) {
+    LOCAL result = FILE ();
+    edoSetHeaders();
+    TRY {
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/drafts/' + draftId(e) HEADERS edoHeaders TO result;
+        IMPORT edoDraft JSON FROM result();
+        status(e) <- edoDraftStatus();
+        docflowId(e) <- GROUP MAX edoRecipientDocflowId(INTEGER r);
+    } CATCH {
+        IF statusHttp() = 404 THEN
+            status(e) <- r'NotFound';
+    }
+}
+
+statusName 'Статус в Доки' (EdoFile e) = (OVERRIDE statusName(edoDocflow(docflowId(e))), edoStatusText(status(e))) CHARWIDTH 25;
+
+edoNewFile (Partner p, NAMEDFILE f) {
+    edoUploadInformal(p, FILE(f), edoTranslit(name(f)) + '.' + extension(f));
+}
+
+edoSendFile 'Загрузить файл в Доки черновиком' (Invoice i) {
+    APPLY;
+    IF canceled() THEN RETURN;
+    IF NOT customer(i) THEN {
+        MESSAGE 'В счёте не указан покупатель';
+        RETURN;
+    }
+    INPUT f = NAMEDFILE DO {
+        edoNewFile(customer(i), f);
+        IF edoInformalResult() THEN NEWSESSION NEW e = EdoFile {
+            draftId(e) <- edoInformalResult();
+            fileName(e) <- STRING[250](name(f) + '.' + extension(f));
+            dateTime(e) <- currentDateTime();
+            partner(e) <- customer(i);
+            invoice(e) <- i;
+            APPLY;
+            MESSAGE 'Файл загружен в Доки черновиком. Откройте Доки, раздел «Черновики», проверьте, подпишите и отправьте.';
+        }
+    }
+}
+
+edoSendFile 'Загрузить файл в Доки черновиком' (Partner p) {
+    APPLY;
+    IF canceled() THEN RETURN;
+    INPUT f = NAMEDFILE DO {
+        edoNewFile(p, f);
+        IF edoInformalResult() THEN NEWSESSION NEW e = EdoFile {
+            draftId(e) <- edoInformalResult();
+            fileName(e) <- STRING[250](name(f) + '.' + extension(f));
+            dateTime(e) <- currentDateTime();
+            partner(e) <- p;
+            APPLY;
+            MESSAGE 'Файл загружен в Доки черновиком. Откройте Доки, раздел «Черновики», проверьте, подпишите и отправьте.';
+        }
+    }
+}
+
+edoLoadError = DATA LOCAL NESTED STRING[500] ();
+
+// без диалогов: годится и для планировщика
+edoUpdateStatuses () {
+    edoLoadError() <- NULL;
+    IF NOT edoToken() OR NOT edoAbonentId() THEN {
+        edoLoadError() <- 'Не настроено подключение к Доки (Настройки, вкладка «ЭДО (Доки)»)';
+        RETURN;
+    }
+    NEWSESSION NESTED (edoLoadError) {
+        TRY {
+            edoLoadDocflows(r'outgoing');
+        } CATCH {
+            edoLoadError() <- STRING[500]('Доки не отдали исходящие документы: ' + messageCaughtException());
+        }
+        TRY {
+            edoLoadDocflows(r'incoming');
+        } CATCH {
+            edoLoadError() <- STRING[500]((CONCAT '\n', edoLoadError(), 'Доки не отдали входящие документы: ' + messageCaughtException()));
+        }
+        FOR sendingError(EdoDocflow d) AND NOT errorMessage(d) DO
+            edoReadError(d);
+
+        // загруженные из lsFusion черновики, которые ещё не стали документооборотами
+        FOR edoDraftId(Invoice i) AND NOT edoDocflowId(i) DO
+            edoReadDraft(i);
+        FOR edoPaymentDraftId(Invoice i) AND NOT edoPaymentDocflowId(i) DO
+            edoReadPaymentDraft(i);
+        FOR draftId(EdoFile e) AND NOT docflowId(e) DO
+            edoReadFileDraft(e);
+
+        invoice(EdoDocflow d) <- edoMatchInvoice(d) IF NOT incoming(d) WHERE d IS EdoDocflow;
+        bill(EdoDocflow d) <- edoMatchBill(d) IF incoming(d) WHERE d IS EdoDocflow;
+
+        edoDocflowId(Invoice i) <- id(edoLastDocflow(i)) WHERE edoLastDocflow(i);
+        edoStatus(Invoice i) <- status(edoLastDocflow(i)) WHERE edoLastDocflow(i);
+        edoStatusError(Invoice i) <- errorText(edoLastDocflow(i)) WHERE edoLastDocflow(i);
+        edoStatusDateTime(Invoice i) <- loaded(edoLastDocflow(i)) WHERE edoLastDocflow(i);
+        APPLY;
+    }
+}
+
+edoRefreshStatuses 'Обновить из Доки' () {
+    edoUpdateStatuses();
+    IF edoLoadError() THEN
+        MESSAGE edoLoadError();
+}
+
+edoOpenInvoice 'Открыть реализацию' (EdoDocflow d) {
+    IF invoice(d) THEN NEWSESSION {
+        edit(invoice(d));
+    }
+}
+
+edoOpenBill 'Открыть поступление' (EdoDocflow d) {
+    IF bill(d) THEN NEWSESSION {
+        edit(bill(d));
+    }
+}
+
+// печатная форма (PDF) документа из Доки: GET /api/v1/docflows/documents/{id}/visualization
+edoShowPdf 'Открыть PDF' (EdoDocflow d) {
+    IF NOT primaryDocumentId(d) THEN RETURN;
+    LOCAL result = FILE ();
+    edoSetHeaders();
+    TRY {
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/docflows/documents/' + primaryDocumentId(d) + r'/visualization'
+            HEADERS edoHeaders TO result;
+    } CATCH {
+        MESSAGE 'Доки не отдали печатную форму: ' + messageCaughtException();
+        RETURN;
+    }
+    open(result(), edoTranslit(name(d)));
+}
+
+EXTEND FORM invoice
+    PROPERTIES(i) READONLY edoStatusName, edoStatusDateTime, edoStatusError
+    PROPERTIES(i) edoSendPayment, edoSendFile
+    PROPERTIES(i) READONLY edoPaymentDraftId, edoPaymentDraftDateTime, edoPaymentStatusName
+;
+
+DESIGN invoice {
+    edoDoki {
+        MOVE PROPERTY(edoStatusName(i));
+        MOVE PROPERTY(edoStatusDateTime(i));
+        MOVE PROPERTY(edoStatusError(i));
+        NEW edoPayment {
+            caption = 'Счёт на оплату';
+            MOVE PROPERTY(edoSendPayment(i));
+            MOVE PROPERTY(edoPaymentDraftId(i));
+            MOVE PROPERTY(edoPaymentDraftDateTime(i));
+            MOVE PROPERTY(edoPaymentStatusName(i));
+        }
+        MOVE PROPERTY(edoSendFile(i));
+    }
+}
+
+FORM edoDocuments 'Документы ЭДО'
+    OBJECTS d = EdoDocflow
+    PROPERTIES(d) READONLY created, directionName, name, counterpartyName, counterpartyInn, statusName, errorText
+    PROPERTIES(d) READONLY numberInvoice ON EDIT edoOpenInvoice(d), numberBill ON EDIT edoOpenBill(d)
+    PROPERTIES(d) edoShowPdf TOOLBAR, edoOpenInvoice TOOLBAR, edoOpenBill TOOLBAR
+    PROPERTIES() edoRefreshStatuses DRAW d TOOLBAR
+    ORDERS created(d) DESC
+    FILTERGROUP attention
+        FILTER 'Требуют внимания' needsAttention(d)
+        FILTER 'Без реализации' NOT invoice(d) AND NOT incoming(d)
+    FILTERGROUP direction
+        FILTER 'Исходящие' NOT incoming(d)
+        FILTER 'Входящие' incoming(d)
+
+    OBJECTS i = Invoice
+    PROPERTIES(i) READONLY number, date, nameCustomer, amount, edoDraftDateTime, edoStatusName, edoStatusDateTime,
+                           edoStatusError, edoPaymentDraftDateTime, edoPaymentStatusName
+    PROPERTIES(i) NEWSESSION EDIT
+    FILTERS (edoDraftId(i) AND NOT edoLastDocflow(i)) OR (edoPaymentDraftId(i) AND NOT edoPaymentDocflowId(i))
+    ORDERS edoDraftDateTime(i) DESC
+
+    OBJECTS f = EdoFile
+    PROPERTIES(f) READONLY dateTime, fileName, namePartner, numberInvoice, statusName
+    ORDERS dateTime(f) DESC
+;
+
+DESIGN edoDocuments {
+    OBJECTS {
+        NEW edoTabs {
+            fill = 1;
+            tabbed = TRUE;
+            MOVE BOX(d) { caption = 'Документы в Доки'; }
+            MOVE BOX(i) { caption = 'Черновики из lsFusion'; }
+            MOVE BOX(f) { caption = 'Файлы в Доки'; }
+        }
+    }
+}
+
+NAVIGATOR {
+    Invoicing.operations {
+        NEW edoDocuments AFTER invoices;
     }
 }
 
@@ -463,7 +1272,7 @@ NAVIGATOR {
 }
 
 EXTEND FORM Invoicing.options
-    PROPERTIES() edoToken, edoUrl, edoAbonentId READONLY, edoSync
+    PROPERTIES() edoToken, edoUrl, edoAbonentId READONLY, edoSync, nameEdoPaymentTemplate
 ;
 
 DESIGN Invoicing.options {
@@ -474,6 +1283,784 @@ DESIGN Invoicing.options {
             MOVE PROPERTY(edoUrl());
             MOVE PROPERTY(edoAbonentId());
             MOVE PROPERTY(edoSync());
+            MOVE PROPERTY(nameEdoPaymentTemplate());
         }
+    }
+}
+
+EXTEND FORM partner
+    PROPERTIES(p) edoSendFile
+;
+
+DESIGN partner {
+    legalInfoOptions {
+        MOVE PROPERTY(edoSendFile(p));
+    }
+}
+
+// ---------- приглашения в ЭДО ----------
+// Исходящее приглашение: ИдЭДО партнёра ищется по ИНН/КПП (GET /api/v1/counterparties/globalIds, Калуга Астрал в
+// приоритете) и отправляется POST /api/v1/invitations; если партнёра нет ни у одного оператора — приглашение письмом
+// (POST /api/v1/invitations/SendEmailInvite). Статусы: GET /api/v1/invitations/{id} и /outgoing; при принятии
+// ИдЭДО подтягивается из адресной книги. Входящие: GET /api/v1/invitations/incoming, принять/отклонить — PUT.
+
+edoInvitationId 'ID приглашения в ЭДО' = DATA STRING[36] (Partner);
+edoInvitationStatus 'Код статуса приглашения' = DATA STRING[20] (Partner);
+edoInvitationDateTime 'Приглашение в ЭДО отправлено' = DATA DATETIME (Partner);
+edoInvitationStatusName 'Приглашение в ЭДО' (Partner p) = CASE
+    WHEN edoInvitationStatus(p) = r'Sent' THEN 'Отправлено, ждём ответа'
+    WHEN edoInvitationStatus(p) = r'Accepted' THEN 'Принято'
+    WHEN edoInvitationStatus(p) = r'Rejected' THEN 'Отклонено'
+    WHEN edoInvitationStatus(p) = r'Deferred' THEN 'Отложено (контрагент регистрируется)'
+    WHEN edoInvitationStatus(p) = r'EmailSent' THEN 'Отправлено письмом'
+    WHEN edoInvitationStatus(p) THEN STRING[50](edoInvitationStatus(p)) CHARWIDTH 25;
+
+// режим проверки: запрос не отправляется, а пишется в edoInviteLog()
+edoInviteDryRun = DATA LOCAL NESTED BOOLEAN ();
+edoInviteLog = DATA LOCAL NESTED TEXT ();
+
+// ИдЭДО по ИНН/КПП
+edoFoundGlobalId = DATA LOCAL STRING[100] (INTEGER);
+
+FORM edoGlobalIds
+    OBJECTS data = INTEGER
+    PROPERTIES(data) edoFoundGlobalId EXTID 'value'
+    FILTERS imported(data)
+;
+
+edoLookupResult = DATA LOCAL STRING[100] ();
+
+edoLookupGlobalId (Partner p) {
+    edoLookupResult() <- NULL;
+    LOCAL result = FILE ();
+    edoSetHeaders();
+    EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/counterparties/globalIds?inn=' + inn(p) +
+                      (OVERRIDE r'&kpp=' + kpp(p AS LegalEntity), '')
+        HEADERS edoHeaders TO result;
+    IMPORT edoGlobalIds JSON FROM result();
+    edoLookupResult() <- GROUP LAST edoFoundGlobalId(INTEGER j) ORDER (IF left(edoFoundGlobalId(j), 3) = r'2AE' THEN 1 ELSE 0), j;
+}
+
+edoInvite 'Пригласить в ЭДО' (Partner p) {
+    IF NOT edoToken() OR NOT edoAbonentId() THEN {
+        MESSAGE 'Не настроено подключение к Доки (Настройки, вкладка «ЭДО (Доки)»)';
+        RETURN;
+    }
+    IF edoId(p) THEN {
+        MESSAGE 'У партнёра уже есть ИдЭДО ' + edoId(p) + ': связь в Доки установлена';
+        RETURN;
+    }
+    IF NOT inn(p) THEN {
+        MESSAGE 'У партнёра не заполнен ИНН';
+        RETURN;
+    }
+    APPLY;
+    IF canceled() THEN RETURN;
+    TRY {
+        edoLookupGlobalId(p);
+    } CATCH {
+        MESSAGE (IF statusHttp() = 400 THEN 'Доки не приняли ИНН/КПП партнёра «' + name(p) + '»: проверьте ИНН (и КПП у организации)'
+                 ELSE 'Доки не нашли контрагента по ИНН: ' + messageCaughtException());
+        RETURN;
+    }
+    LOCAL result = FILE ();
+    LOCAL body = FILE ();
+    IF edoLookupResult() THEN {
+        IF NOT edoInviteDryRun() THEN
+            ASK 'Отправить «' + name(p) + '» приглашение к обмену документами в Доки (ИдЭДО ' + edoLookupResult() + ')?' DO { } ELSE RETURN;
+        EXPORT JSON FROM recipientGlobalId = edoLookupResult() TO body;
+        IF edoInviteDryRun() THEN {
+            fileToString(body(), 'UTF-8');
+            edoInviteLog() <- 'POST ' + edoApiUrl() + '/api/v1/invitations ' + resultString();
+            RETURN;
+        }
+        edoSetHeaders();
+        TRY {
+            EXTERNAL HTTP POST edoApiUrl() + r'/api/v1/invitations' HEADERS edoHeaders PARAMS body() TO result;
+        } CATCH {
+            MESSAGE 'Доки не отправили приглашение: ' + messageCaughtException();
+            RETURN;
+        }
+        fileToString(result(), 'UTF-8');
+        NEWSESSION {
+            edoInvitationId(p) <- STRING[36](replace(trim(resultString()), '"', ''));
+            edoInvitationStatus(p) <- r'Sent';
+            edoInvitationDateTime(p) <- currentDateTime();
+            APPLY;
+        }
+        MESSAGE 'Приглашение отправлено. Когда контрагент примет его, нажмите «Обновить приглашения» — ИдЭДО загрузится сам.';
+    } ELSE {
+        IF NOT email(p) THEN {
+            MESSAGE 'Партнёра нет в ЭДО ни у одного оператора, а email у него не заполнен: укажите email в карточке, чтобы пригласить письмом';
+            RETURN;
+        }
+        IF length(inn(p)) = 10 AND NOT kpp(p AS LegalEntity) THEN {
+            MESSAGE 'Партнёра нет в ЭДО; чтобы пригласить организацию письмом, заполните её КПП';
+            RETURN;
+        }
+        IF edoInviteDryRun() THEN {
+            edoInviteLog() <- 'POST ' + edoApiUrl() + '/api/v1/invitations/SendEmailInvite?abonentId=' + edoAbonentId() +
+                              ' recipientEmail=' + email(p) + ' recipientInn=' + inn(p) + (OVERRIDE ' recipientKpp=' + kpp(p AS LegalEntity), '');
+            RETURN;
+        }
+        ASK 'Партнёра «' + name(p) + '» нет в ЭДО. Отправить приглашение в Доки письмом на ' + email(p) + '?' DO { } ELSE RETURN;
+        edoSetHeaders();
+        edoHeaders(r'abonentId') <- NULL;
+        edoHeaders(r'Content-Type') <- r'multipart/form-data';
+        TRY {
+            EXTERNAL HTTP POST edoApiUrl() + r'/api/v1/invitations/SendEmailInvite?abonentId=' + edoAbonentId()
+                BODYPARAMNAMES r'recipientEmail', r'recipientInn', r'recipientKpp'
+                HEADERS edoHeaders
+                PARAMS STRING(email(p)), inn(p), STRING(kpp(p AS LegalEntity));
+        } CATCH {
+            MESSAGE 'Доки не отправили приглашение письмом: ' + messageCaughtException();
+            RETURN;
+        }
+        NEWSESSION {
+            edoInvitationId(p) <- NULL;
+            edoInvitationStatus(p) <- r'EmailSent';
+            edoInvitationDateTime(p) <- currentDateTime();
+            APPLY;
+        }
+        MESSAGE 'Приглашение отправлено письмом. Когда контрагент зарегистрируется в ЭДО, нажмите «Загрузить ИдЭДО из Доки».';
+    }
+}
+
+// исходящие приглашения (GET /api/v1/invitations/outgoing — только неотвеченные и отклонённые) и одно приглашение
+edoInvitationRowId = DATA LOCAL STRING[36] (INTEGER);
+edoInvitationRowStatus = DATA LOCAL STRING[20] (INTEGER);
+edoInvitationRowDate = DATA LOCAL STRING[40] (INTEGER);
+edoInvitationRowInn = DATA LOCAL STRING[12] (INTEGER);
+edoInvitationRowKpp = DATA LOCAL STRING[9] (INTEGER);
+edoInvitationRowName = DATA LOCAL STRING[300] (INTEGER);
+GROUP edoInvRecipient EXTID 'recipient';
+GROUP edoInvSender EXTID 'sender';
+
+FORM edoInvitationsOut
+    OBJECTS data = INTEGER
+    PROPERTIES(data) edoInvitationRowId EXTID 'id', edoInvitationRowStatus EXTID 'invitationStatus',
+                     edoInvitationRowDate EXTID 'sentDate'
+    PROPERTIES(data) IN edoInvRecipient edoInvitationRowInn EXTID 'inn', edoInvitationRowKpp EXTID 'kpp',
+                                        edoInvitationRowName EXTID 'organizationName'
+    FILTERS imported(data)
+;
+
+edoInvitationOneStatus = DATA LOCAL STRING[20] ();
+
+edoInvitationMatch (INTEGER j, Partner p) = edoInvitationRowInn(j) = inn(p) AND NOT p IS Company AND
+    (NOT kpp(p AS LegalEntity) OR NOT edoInvitationRowKpp(j) OR edoInvitationRowKpp(j) = kpp(p AS LegalEntity));
+
+// входящие приглашения
+CLASS EdoInvitation 'Входящее приглашение в ЭДО';
+id 'ID приглашения' = DATA STRING[36] (EdoInvitation) IN id;
+edoInvitation (STRING[36] id) = GROUP AGGR EdoInvitation e BY id(e);
+senderName 'От кого' = DATA STRING[300] (EdoInvitation) CHARWIDTH 30;
+senderInn 'ИНН' = DATA STRING[12] (EdoInvitation);
+sentDate 'Получено' = DATA DATETIME (EdoInvitation);
+status 'Код статуса' = DATA STRING[20] (EdoInvitation);
+statusName 'Статус' (EdoInvitation e) = CASE
+    WHEN status(e) = r'Sent' THEN 'Ждёт вашего ответа'
+    WHEN status(e) = r'Accepted' THEN 'Принято'
+    WHEN status(e) = r'Rejected' THEN 'Отклонено'
+    ELSE STRING[50](status(e));
+partner 'Партнёр' (EdoInvitation e) = GROUP MAX Partner p IF inn(p) = senderInn(e) AND NOT p IS Company;
+namePartner 'Партнёр' (EdoInvitation e) = name(partner(e));
+
+FORM edoInvitationsIn
+    OBJECTS data = INTEGER
+    PROPERTIES(data) edoInvitationRowId EXTID 'id', edoInvitationRowStatus EXTID 'invitationStatus',
+                     edoInvitationRowDate EXTID 'sentDate'
+    PROPERTIES(data) IN edoInvSender edoInvitationRowInn EXTID 'inn', edoInvitationRowName EXTID 'organizationName'
+    FILTERS imported(data)
+;
+
+edoInvitationsStatus 'Приглашения' = DATA STRING[300] () CHARWIDTH 50;
+
+edoUpdateInvitations 'Обновить приглашения' () {
+    IF NOT edoToken() OR NOT edoAbonentId() THEN {
+        MESSAGE 'Не настроено подключение к Доки (Настройки, вкладка «ЭДО (Доки)»)';
+        RETURN;
+    }
+    LOCAL accepted = BOOLEAN ();
+    NEWSESSION NESTED (accepted) {
+        LOCAL result = FILE ();
+        // приглашения, отправленные из кабинета Доки: исходящие неотвеченные/отклонённые по ИНН партнёра
+        edoSetHeaders();
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/invitations/outgoing?count=100' HEADERS edoHeaders TO result;
+        IMPORT edoInvitationsOut JSON FROM result();
+        FOR Partner p IS Partner AND NOT edoId(p) AND (GROUP SUM 1 IF edoInvitationMatch(INTEGER j, p)) DO {
+            edoInvitationId(p) <- GROUP LAST edoInvitationRowId(INTEGER j) ORDER edoInvitationRowDate(j), j WHERE edoInvitationMatch(j, p);
+            edoInvitationStatus(p) <- GROUP LAST edoInvitationRowStatus(INTEGER j) ORDER edoInvitationRowDate(j), j WHERE edoInvitationMatch(j, p);
+            edoInvitationDateTime(p) <- GROUP LAST edoDateTime(edoInvitationRowDate(INTEGER j)) ORDER edoInvitationRowDate(j), j WHERE edoInvitationMatch(j, p);
+        }
+        // принятые в /outgoing не попадают — статус своих неотвеченных проверяется по одному
+        FOR edoInvitationId(Partner p) AND (edoInvitationStatus(p) = r'Sent' OR edoInvitationStatus(p) = r'Deferred') AND
+            NOT (GROUP SUM 1 IF edoInvitationRowId(INTEGER j) = edoInvitationId(p)) DO {
+            edoSetHeaders();
+            TRY {
+                EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/invitations/' + edoInvitationId(p) HEADERS edoHeaders TO result;
+                IMPORT JSON FROM result() TO() edoInvitationOneStatus = invitationStatus;
+                edoInvitationStatus(p) <- edoInvitationOneStatus();
+                IF edoInvitationOneStatus() = r'Accepted' THEN accepted() <- TRUE;
+            } CATCH {
+                edoInvitationsStatus() <- STRING[300]('Не удалось проверить приглашение «' + name(p) + '»: ' + messageCaughtException());
+            }
+        }
+        // входящие приглашения (только ждущие ответа)
+        edoSetHeaders();
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/invitations/incoming?count=100' HEADERS edoHeaders TO result;
+        IMPORT edoInvitationsIn JSON FROM result();
+        FOR [GROUP SUM 1 IF imported(INTEGER j) BY edoInvitationRowId(j)](STRING[36] newId) AND NOT edoInvitation(newId)
+            NEW e = EdoInvitation DO
+            id(e) <- newId;
+        FOR edoInvitationRowId(INTEGER j) = id(EdoInvitation e) DO {
+            senderName(e) <- edoInvitationRowName(j);
+            senderInn(e) <- edoInvitationRowInn(j);
+            sentDate(e) <- edoDateTime(edoInvitationRowDate(j));
+            status(e) <- edoInvitationRowStatus(j);
+        }
+        edoInvitationsStatus() <- STRING[300]('Обновлено ' + STRING[20](currentDateTime()) + ': ждут ответа контрагентов — ' +
+            (OVERRIDE (GROUP SUM 1 IF edoInvitationStatus(Partner p) = r'Sent'), 0) + ', входящих ждут вашего ответа — ' +
+            (OVERRIDE (GROUP SUM 1 IF status(EdoInvitation e) = r'Sent'), 0));
+        APPLY;
+    }
+    IF accepted() THEN
+        edoLoadContacts();
+}
+
+edoAnswerInvitation (EdoInvitation e, STRING kind) {
+    edoSetHeaders();
+    TRY {
+        EXTERNAL HTTP PUT edoApiUrl() + r'/api/v1/invitations/' + id(e) + r'/' + kind HEADERS edoHeaders;
+    } CATCH {
+        MESSAGE 'Доки не приняли ответ: ' + messageCaughtException();
+        RETURN;
+    }
+    NEWSESSION {
+        status(e) <- IF kind = r'acceptance' THEN r'Accepted' ELSE r'Rejected';
+        APPLY;
+    }
+}
+
+edoAcceptInvitation 'Принять' (EdoInvitation e) {
+    ASK 'Принять приглашение «' + senderName(e) + '» к обмену документами?' DO {
+        edoAnswerInvitation(e, r'acceptance');
+        edoLoadContacts();
+    }
+}
+
+edoRejectInvitation 'Отклонить' (EdoInvitation e) {
+    ASK 'Отклонить приглашение «' + senderName(e) + '»?' DO
+        edoAnswerInvitation(e, r'rejection');
+}
+
+EXTEND FORM partner
+    PROPERTIES(p) edoInvite
+    PROPERTIES(p) READONLY edoInvitationStatusName, edoInvitationDateTime
+;
+
+DESIGN partner {
+    legalInfoOptions {
+        MOVE PROPERTY(edoInvite(p));
+        MOVE PROPERTY(edoInvitationStatusName(p));
+        MOVE PROPERTY(edoInvitationDateTime(p));
+    }
+}
+
+EXTEND FORM edoWizard
+    PROPERTIES(p) READONLY edoInvitationStatusName, edoInvitationDateTime
+    PROPERTIES(p) edoInvite TOOLBAR
+    PROPERTIES() edoUpdateInvitations
+    PROPERTIES() READONLY edoInvitationsStatus
+
+    OBJECTS ei = EdoInvitation
+    PROPERTIES(ei) READONLY sentDate, senderName, senderInn, namePartner, statusName
+    PROPERTIES(ei) edoAcceptInvitation TOOLBAR, edoRejectInvitation TOOLBAR
+    FILTERS status(ei) = r'Sent'
+;
+
+DESIGN edoWizard {
+    edoStep3Box {
+        MOVE PROPERTY(edoUpdateInvitations());
+        MOVE PROPERTY(edoInvitationsStatus());
+        MOVE BOX(ei) { caption = 'Входящие приглашения'; }
+    }
+}
+
+// ---------- подпись ЭП в браузере и отправка ----------
+// Подпись — открепленная CAdES-BES, ставится в браузере пользователя (web/init/edoDokiSign.js): Рутокен Плагин или
+// КриптоПро ЭЦП Browser plug-in, что установлено. Свои черновики: GET /api/v1/drafts/{id}/file → подпись →
+// POST /api/v2/drafts/{id}/sign → POST /api/v2/drafts/{id}/dispatch. Ответы на входящие (подпись, отказ):
+// PUT /api/v1/docflows/{id}/actions/sign | rejection → запросы на подпись GET /api/v1/cryptography/requests →
+// файл запроса → подпись → POST /api/v1/cryptography/requests/{id}/sign.
+
+edoSignPluginSetting 'Плагин подписи (rutoken / cryptopro, пусто — авто)' = DATA STRING[20] ();
+
+// ИНН своей организации в Доки — по нему выбирается сертификат
+edoOwnInn () = GROUP MAX inn(Company c) IF edoId(c);
+
+// режим проверки: файл не подписывается (подпись-заглушка), POST/PUT в Доки не выполняются, а пишутся в edoSignLog()
+edoSignDryRun = DATA LOCAL NESTED BOOLEAN ();
+edoSignLog = DATA LOCAL NESTED TEXT ();
+
+edoSignResult = DATA LOCAL TEXT ();
+edoSignOk = DATA LOCAL BOOLEAN ();
+edoSignature = DATA LOCAL TEXT ();
+edoSignPluginUsed = DATA LOCAL STRING[50] ();
+edoSignCertificate = DATA LOCAL STRING[300] ();
+edoSignError = DATA LOCAL TEXT ();
+edoSignatureFile = DATA LOCAL FILE ();
+
+edoAddLog (TEXT s) {
+    edoSignLog() <- CONCAT '\n', edoSignLog(), s;
+}
+
+// библиотеки плагинов (web/edoDoki): rutoken-plugin.min.js входит в модуль, cadesplugin_api.js КриптоПро кладётся
+// рядом отдельно (см. README); если какой-то нет, работает тот плагин, чья библиотека есть
+edoLoadSignLibraries () {
+    readResource(r'web/edoDoki/rutoken-plugin.min.js', NULL);
+    IF resource() THEN INTERNAL CLIENT WAIT 'edoDoki/rutoken-plugin.min.js';
+    readResource(r'web/edoDoki/cadesplugin_api.js', NULL);
+    IF resource() THEN INTERNAL CLIENT WAIT 'edoDoki/cadesplugin_api.js';
+}
+
+// подписать файл в браузере; результат: edoSignOk(), edoSignatureFile() или edoSignError()
+edoClientSign (FILE f) {
+    edoSignOk() <- NULL;
+    edoSignError() <- NULL;
+    edoSignatureFile() <- NULL;
+    IF edoSignDryRun() THEN {
+        edoAddLog('подпись файла ' + length(encodeBase64Unchunked(RAWFILE(f))) + ' символов base64 — заглушка');
+        edoSignOk() <- TRUE;
+        edoSignatureFile() <- file(decodeBase64('MA=='), 'sig');
+        RETURN;
+    }
+    edoLoadSignLibraries();
+    INTERNAL CLIENT 'edoDokiSign' PARAMS encodeBase64Unchunked(RAWFILE(f)), edoOwnInn(), edoSignPluginSetting() TO edoSignResult;
+    IMPORT JSON FROM JSONFILE(edoSignResult()) TO() edoSignOk = ok, edoSignature = signature, edoSignPluginUsed = plugin,
+                                                    edoSignCertificate = certificate, edoSignError = error;
+    IF edoSignOk() THEN
+        edoSignatureFile() <- file(decodeBase64(edoSignature()), 'sig');
+    ELSE
+        edoSignError() <- OVERRIDE edoSignError(), 'браузер не вернул подпись';
+}
+
+edoCheckSignPlugins 'Проверить плагин подписи' () {
+    LOCAL check = TEXT ();
+    edoLoadSignLibraries();
+    INTERNAL CLIENT 'edoDokiSignCheck' TO check;
+    LOCAL hasRutoken = BOOLEAN ();
+    LOCAL hasCryptopro = BOOLEAN ();
+    IMPORT JSON FROM JSONFILE(check()) TO() hasRutoken = rutoken, hasCryptopro = cryptopro;
+    MESSAGE 'В этом браузере: Рутокен Плагин — ' + (IF hasRutoken() THEN 'есть' ELSE 'нет') +
+            ', КриптоПро ЭЦП Browser plug-in — ' + (IF hasCryptopro() THEN 'есть' ELSE 'нет') +
+            (IF NOT hasRutoken() AND NOT hasCryptopro() THEN '. Подписывать отсюда нельзя: установите один из плагинов.' ELSE '.');
+}
+
+edoSignedResult = DATA LOCAL TEXT ();
+edoSignIsValid = DATA LOCAL BOOLEAN ();
+edoSignValidationError = DATA LOCAL TEXT ();
+edoDispatchStarted = DATA LOCAL BOOLEAN (INTEGER);
+FORM edoDispatchResult
+    OBJECTS value = INTEGER
+    PROPERTIES(value) edoDispatchStarted EXTID 'isStarted'
+    FILTERS imported(value)
+;
+
+// подписать свой черновик и (если send) отправить; итог — сообщением
+edoSignDraft (STRING draftId, BOOLEAN send) {
+    IF NOT edoToken() OR NOT edoAbonentId() THEN {
+        MESSAGE 'Не настроено подключение к Доки (Настройки, вкладка «ЭДО (Доки)»)';
+        RETURN;
+    }
+    LOCAL draftFile = FILE ();
+    LOCAL result = FILE ();
+    edoSetHeaders();
+    TRY {
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/drafts/' + draftId + r'/file' HEADERS edoHeaders TO draftFile;
+    } CATCH {
+        MESSAGE 'Доки не отдали файл черновика: ' + messageCaughtException();
+        RETURN;
+    }
+    edoClientSign(draftFile());
+    IF NOT edoSignOk() THEN {
+        MESSAGE 'Документ не подписан: ' + edoSignError();
+        RETURN;
+    }
+    IF edoSignDryRun() THEN
+        edoAddLog('POST ' + edoApiUrl() + '/api/v2/drafts/' + draftId + '/sign (SignFile)');
+    ELSE {
+        edoSetHeaders();
+        edoHeaders(r'Content-Type') <- r'multipart/form-data';
+        TRY {
+            EXTERNAL HTTP POST edoApiUrl() + r'/api/v2/drafts/' + draftId + r'/sign'
+                BODYPARAMNAMES r'SignFile;signature.sig' HEADERS edoHeaders PARAMS edoSignatureFile() TO result;
+        } CATCH {
+            MESSAGE 'Доки не приняли подпись: ' + messageCaughtException();
+            RETURN;
+        }
+        IMPORT JSON FROM result() TO() edoSignIsValid = signIsValid, edoSignValidationError = errorMessage;
+        IF NOT edoSignIsValid() THEN {
+            MESSAGE 'Доки сочли подпись недействительной: ' + (OVERRIDE edoSignValidationError(), 'без пояснений');
+            RETURN;
+        }
+    }
+    IF NOT send THEN {
+        IF NOT edoSignDryRun() THEN
+            MESSAGE 'Черновик подписан (' + edoSignPluginUsed() + ', ' + edoSignCertificate() + ') и остался в Доки неотправленным.';
+        RETURN;
+    }
+    IF edoSignDryRun() THEN {
+        edoAddLog('POST ' + edoApiUrl() + '/api/v2/drafts/' + draftId + '/dispatch');
+        RETURN;
+    }
+    edoSetHeaders();
+    TRY {
+        EXTERNAL HTTP POST edoApiUrl() + r'/api/v2/drafts/' + draftId + r'/dispatch' HEADERS edoHeaders TO result;
+    } CATCH {
+        MESSAGE 'Документ подписан, но Доки не отправили его: ' + messageCaughtException() + '. Отправьте его из кабинета Доки.';
+        RETURN;
+    }
+    IMPORT edoDispatchResult JSON FROM result();
+    IF (GROUP SUM 1 IF edoDispatchStarted(INTEGER j)) THEN
+        MESSAGE 'Документ подписан (' + edoSignPluginUsed() + ') и отправлен. Статус обновится по кнопке «Обновить из Доки».';
+    ELSE
+        MESSAGE 'Документ подписан, но Доки не начали отправку. Проверьте черновик в кабинете Доки.';
+}
+
+edoConfirmSend (STRING what, STRING whom) = 'Подписать вашей электронной подписью и отправить ' + what + ' контрагенту «' + whom +
+    '»? Отправленный документ станет юридически значимым; отозвать его можно только аннулированием.';
+
+edoSignSendUpd 'Подписать и отправить УПД' (Invoice i) {
+    IF NOT edoDraftId(i) THEN {
+        MESSAGE 'Сначала загрузите УПД в Доки черновиком';
+        RETURN;
+    }
+    IF edoSignDryRun() THEN edoSignDraft(edoDraftId(i), TRUE);
+    ELSE ASK edoConfirmSend('УПД № ' + number(i), name(customer(i))) DO edoSignDraft(edoDraftId(i), TRUE);
+}
+
+edoSignOnlyUpd 'Только подписать УПД (без отправки)' (Invoice i) {
+    IF NOT edoDraftId(i) THEN {
+        MESSAGE 'Сначала загрузите УПД в Доки черновиком';
+        RETURN;
+    }
+    edoSignDraft(edoDraftId(i), NULL);
+}
+
+edoSignSendPayment 'Подписать и отправить счёт' (Invoice i) {
+    IF NOT edoPaymentDraftId(i) THEN {
+        MESSAGE 'Сначала загрузите счёт на оплату в Доки черновиком';
+        RETURN;
+    }
+    IF edoSignDryRun() THEN edoSignDraft(edoPaymentDraftId(i), TRUE);
+    ELSE ASK edoConfirmSend('счёт на оплату № ' + number(i), name(customer(i))) DO edoSignDraft(edoPaymentDraftId(i), TRUE);
+}
+
+edoSignSendUkd 'Подписать и отправить УКД' (Bill b) {
+    IF NOT edoUkdDraftId(b) THEN {
+        MESSAGE 'Сначала загрузите УКД в Доки черновиком';
+        RETURN;
+    }
+    IF edoSignDryRun() THEN edoSignDraft(edoUkdDraftId(b), TRUE);
+    ELSE ASK edoConfirmSend('УКД № ' + number(b), name(edoUkdBuyer(b))) DO edoSignDraft(edoUkdDraftId(b), TRUE);
+}
+
+edoSignSendFile 'Подписать и отправить' (EdoFile e) {
+    IF edoSignDryRun() THEN edoSignDraft(draftId(e), TRUE);
+    ELSE ASK edoConfirmSend('файл «' + fileName(e) + '»', namePartner(e)) DO edoSignDraft(draftId(e), TRUE);
+}
+
+edoSignOnlyFile 'Только подписать (без отправки)' (EdoFile e) {
+    edoSignDraft(draftId(e), NULL);
+}
+
+// ---------- ответы на входящие: подпись и отказ ----------
+
+edoRequestId = DATA LOCAL STRING[36] (INTEGER);
+edoRequestDocflowId = DATA LOCAL STRING[36] (INTEGER);
+FORM edoSignRequests
+    OBJECTS data = INTEGER
+    PROPERTIES(data) edoRequestId EXTID 'id', edoRequestDocflowId EXTID 'docflowId'
+    FILTERS imported(data)
+;
+
+// подписать запросы на подпись по документообороту (Доки создают их после действия, иногда не сразу)
+edoSignRequestsOf (STRING docflowId) {
+    LOCAL result = FILE ();
+    LOCAL requestFile = FILE ();
+    LOCAL signed = INTEGER ();
+    LOCAL attempt = INTEGER ();
+    signed() <- 0;
+    attempt() <- 0;
+    WHILE attempt() < 5 AND signed() = 0 DO {
+        attempt() <- attempt() + 1;
+        IF attempt() > 1 THEN sleep(2000);
+        edoSetHeaders();
+        EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/cryptography/requests' HEADERS edoHeaders TO result;
+        IMPORT edoSignRequests JSON FROM result();
+        FOR edoRequestDocflowId(INTEGER j) = docflowId ORDER j DO {
+            edoSetHeaders();
+            EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/cryptography/requests/' + edoRequestId(j) + r'/file'
+                HEADERS edoHeaders TO requestFile;
+            edoClientSign(requestFile());
+            IF NOT edoSignOk() THEN {
+                MESSAGE 'Документ не подписан: ' + edoSignError();
+                RETURN;
+            }
+            IF edoSignDryRun() THEN
+                edoAddLog('POST ' + edoApiUrl() + '/api/v1/cryptography/requests/' + edoRequestId(j) + '/sign (DocumentSign)');
+            ELSE {
+                edoSetHeaders();
+                edoHeaders(r'Content-Type') <- r'multipart/form-data';
+                EXTERNAL HTTP POST edoApiUrl() + r'/api/v1/cryptography/requests/' + edoRequestId(j) + r'/sign'
+                    BODYPARAMNAMES r'DocumentSign;signature.sig' HEADERS edoHeaders PARAMS edoSignatureFile();
+            }
+            signed() <- signed() + 1;
+        }
+        IF edoSignDryRun() THEN BREAK;
+    }
+    IF edoSignDryRun() THEN
+        edoAddLog('запросов на подпись по документообороту: ' + signed());
+    ELSE IF signed() > 0 THEN
+        MESSAGE 'Подписано (' + edoSignPluginUsed() + '). Статус обновится по кнопке «Обновить из Доки».';
+    ELSE
+        MESSAGE 'Доки не создали запрос на подпись. Проверьте документ в кабинете Доки.';
+}
+
+edoCanAnswer (EdoDocflow d) = incoming(d) AND status(d) = r'ResponseSignatureRequired';
+
+edoSignIncoming 'Подписать' (EdoDocflow d) {
+    IF NOT edoCanAnswer(d) THEN {
+        MESSAGE 'Подписать можно входящий документ со статусом «Ждёт вашей подписи»';
+        RETURN;
+    }
+    IF NOT type(d) = r'Informal' THEN {
+        MESSAGE 'Это формализованный документ (' + type(d) + '): титул покупателя пока подписывается в кабинете Доки';
+        RETURN;
+    }
+    IF NOT edoSignDryRun() THEN {
+        ASK 'Подписать вашей электронной подписью «' + name(d) + '» от «' + counterpartyName(d) + '»? Подпись юридически значима.'
+            DO { } ELSE RETURN;
+    }
+    IF edoSignDryRun() THEN
+        edoAddLog('PUT ' + edoApiUrl() + '/api/v1/docflows/' + id(d) + '/actions/sign');
+    ELSE {
+        edoSetHeaders();
+        TRY {
+            EXTERNAL HTTP PUT edoApiUrl() + r'/api/v1/docflows/' + id(d) + r'/actions/sign' HEADERS edoHeaders;
+        } CATCH {
+            MESSAGE 'Доки не начали подписание: ' + messageCaughtException();
+            RETURN;
+        }
+    }
+    edoSignRequestsOf(id(d));
+}
+
+edoRejectComment 'Причина отказа' = DATA LOCAL NESTED STRING[500] ();
+FORM edoRejectDialog 'Отказ в подписи'
+    PROPERTIES() edoRejectComment
+;
+DESIGN edoRejectDialog {
+    OBJECTS {
+        MOVE PROPERTY(edoRejectComment()) { charWidth = 60; }
+    }
+}
+
+edoRejectIncoming 'Отказать в подписи' (EdoDocflow d) {
+    IF NOT edoCanAnswer(d) THEN {
+        MESSAGE 'Отказать можно во входящем документе со статусом «Ждёт вашей подписи»';
+        RETURN;
+    }
+    IF NOT edoSignDryRun() THEN {
+        edoRejectComment() <- NULL;
+        DIALOG edoRejectDialog DO { } ELSE RETURN;
+        IF NOT edoRejectComment() THEN {
+            MESSAGE 'Укажите причину отказа';
+            RETURN;
+        }
+    }
+    LOCAL body = FILE ();
+    EXPORT JSON FROM message = (OVERRIDE edoRejectComment(), 'проверка') TO body;
+    IF edoSignDryRun() THEN {
+        fileToString(body(), 'UTF-8');
+        edoAddLog('PUT ' + edoApiUrl() + '/api/v1/docflows/' + id(d) + '/actions/rejection ' + resultString());
+    } ELSE {
+        edoSetHeaders();
+        TRY {
+            EXTERNAL HTTP PUT edoApiUrl() + r'/api/v1/docflows/' + id(d) + r'/actions/rejection' HEADERS edoHeaders PARAMS body();
+        } CATCH {
+            MESSAGE 'Доки не приняли отказ: ' + messageCaughtException();
+            RETURN;
+        }
+    }
+    edoSignRequestsOf(id(d));
+}
+
+EXTEND FORM invoice
+    PROPERTIES(i) edoSignSendUpd, edoSignOnlyUpd, edoSignSendPayment
+;
+
+DESIGN invoice {
+    edoDoki {
+        MOVE PROPERTY(edoSignSendUpd(i)) AFTER PROPERTY(edoSendDraft(i));
+        MOVE PROPERTY(edoSignOnlyUpd(i)) AFTER PROPERTY(edoSignSendUpd(i));
+    }
+    edoPayment {
+        MOVE PROPERTY(edoSignSendPayment(i)) AFTER PROPERTY(edoSendPayment(i));
+    }
+}
+
+EXTEND FORM bill
+    PROPERTIES(b) edoSignSendUkd SHOWIF isCreditNote(b)
+;
+
+DESIGN bill {
+    edoDoki {
+        MOVE PROPERTY(edoSignSendUkd(b)) AFTER PROPERTY(edoSendUkd(b));
+    }
+}
+
+EXTEND FORM edoDocuments
+    PROPERTIES(d) edoSignIncoming TOOLBAR SHOWIF edoCanAnswer(d), edoRejectIncoming TOOLBAR SHOWIF edoCanAnswer(d)
+    PROPERTIES(f) edoSignSendFile TOOLBAR, edoSignOnlyFile TOOLBAR
+    PROPERTIES() edoCheckSignPlugins DRAW d TOOLBAR
+;
+
+EXTEND FORM Invoicing.options
+    PROPERTIES() edoSignPluginSetting, edoCheckSignPlugins
+;
+
+DESIGN Invoicing.options {
+    edoDoki {
+        MOVE PROPERTY(edoSignPluginSetting());
+        MOVE PROPERTY(edoCheckSignPlugins());
+    }
+}
+
+// ---------- вкладка «ЭДО (Доки)» в отгрузке: те же действия над её реализацией ----------
+
+edoShipmentInvoice (Shipment s) = maxInvoice(s);
+edoShipmentNoInvoice (Shipment s) = 'Нет реализации: ЭДО-документы формируются по реализации' IF s IS Shipment AND NOT maxInvoice(s);
+edoShipmentInvoiceNumber 'Реализация' (Shipment s) = number(maxInvoice(s));
+edoShipmentStatusName 'Статус УПД в Доки' (Shipment s) = edoStatusName(maxInvoice(s));
+edoShipmentStatusDateTime 'Статус обновлён' (Shipment s) = edoStatusDateTime(maxInvoice(s));
+edoShipmentStatusError 'Ошибка' (Shipment s) = edoStatusError(maxInvoice(s));
+edoShipmentDraftId 'Черновик УПД в Доки' (Shipment s) = edoDraftId(maxInvoice(s));
+edoShipmentPaymentStatusName 'Счёт в Доки' (Shipment s) = edoPaymentStatusName(maxInvoice(s));
+
+edoShipmentOpenInvoice 'Открыть реализацию' (Shipment s) { IF maxInvoice(s) THEN NEWSESSION { edit(maxInvoice(s)); } }
+edoShipmentSendDraft 'Загрузить УПД в Доки черновиком' (Shipment s) { IF maxInvoice(s) THEN edoSendDraft(maxInvoice(s)); }
+edoShipmentShowUpd 'XML УПД' (Shipment s) { IF maxInvoice(s) THEN edoShowUpd(maxInvoice(s)); }
+edoShipmentSignSendUpd 'Подписать и отправить УПД' (Shipment s) { IF maxInvoice(s) THEN edoSignSendUpd(maxInvoice(s)); }
+edoShipmentSendPayment 'Загрузить счёт на оплату в Доки черновиком' (Shipment s) { IF maxInvoice(s) THEN edoSendPayment(maxInvoice(s)); }
+edoShipmentSignSendPayment 'Подписать и отправить счёт' (Shipment s) { IF maxInvoice(s) THEN edoSignSendPayment(maxInvoice(s)); }
+edoShipmentSendFile 'Загрузить файл в Доки черновиком' (Shipment s) { IF maxInvoice(s) THEN edoSendFile(maxInvoice(s)); }
+
+EXTEND FORM shipment
+    PROPERTIES(s) READONLY edoShipmentNoInvoice, edoShipmentInvoiceNumber, edoShipmentStatusName, edoShipmentStatusDateTime,
+                           edoShipmentStatusError, edoShipmentDraftId, edoShipmentPaymentStatusName
+    PROPERTIES(s) edoShipmentOpenInvoice SHOWIF maxInvoice(s), edoShipmentSendDraft SHOWIF maxInvoice(s),
+                  edoShipmentShowUpd SHOWIF maxInvoice(s), edoShipmentSignSendUpd SHOWIF maxInvoice(s),
+                  edoShipmentSendPayment SHOWIF maxInvoice(s), edoShipmentSignSendPayment SHOWIF maxInvoice(s),
+                  edoShipmentSendFile SHOWIF maxInvoice(s)
+;
+
+DESIGN shipment {
+    details {
+        NEW edoDoki {
+            caption = 'ЭДО (Доки)';
+            MOVE PROPERTY(edoShipmentNoInvoice(s)) { caption = ''; }
+            MOVE PROPERTY(edoShipmentInvoiceNumber(s));
+            MOVE PROPERTY(edoShipmentOpenInvoice(s));
+            MOVE PROPERTY(edoShipmentSendDraft(s));
+            MOVE PROPERTY(edoShipmentShowUpd(s));
+            MOVE PROPERTY(edoShipmentSignSendUpd(s));
+            MOVE PROPERTY(edoShipmentDraftId(s));
+            MOVE PROPERTY(edoShipmentStatusName(s));
+            MOVE PROPERTY(edoShipmentStatusDateTime(s));
+            MOVE PROPERTY(edoShipmentStatusError(s));
+            MOVE PROPERTY(edoShipmentSendPayment(s));
+            MOVE PROPERTY(edoShipmentSignSendPayment(s));
+            MOVE PROPERTY(edoShipmentPaymentStatusName(s));
+            MOVE PROPERTY(edoShipmentSendFile(s));
+        }
+    }
+}
+
+// ---------- приглашение в ЭДО из документов ----------
+
+edoOfferInvite (Partner p) + {
+    ASK 'Покупателя «' + name(p) + '» нет в ЭДО (нет ИдЭДО в адресной книге Доки). Пригласить его к обмену документами в Доки?' DO
+        edoInvite(p);
+}
+
+edoNotInEdoText (Partner p) = 'Покупатель не в ЭДО' + (OVERRIDE ': приглашение — ' + edoInvitationStatusName(p), '') IF p IS Partner AND NOT edoId(p);
+
+edoCustomerNotInEdo 'ЭДО с покупателем' (Invoice i) = edoNotInEdoText(customer(i));
+edoInviteCustomer 'Пригласить покупателя в ЭДО' (Invoice i) { IF customer(i) THEN edoInvite(customer(i)); }
+
+EXTEND FORM invoice
+    PROPERTIES(i) READONLY edoCustomerNotInEdo
+    PROPERTIES(i) edoInviteCustomer SHOWIF edoCustomerNotInEdo(i)
+;
+
+DESIGN invoice {
+    edoDoki {
+        MOVE PROPERTY(edoCustomerNotInEdo(i)) FIRST;
+        MOVE PROPERTY(edoInviteCustomer(i)) AFTER PROPERTY(edoCustomerNotInEdo(i));
+    }
+}
+
+edoShipmentCustomerNotInEdo 'ЭДО с покупателем' (Shipment s) = edoNotInEdoText(customer(s));
+edoShipmentInviteCustomer 'Пригласить покупателя в ЭДО' (Shipment s) { IF customer(s) THEN edoInvite(customer(s)); }
+
+EXTEND FORM shipment
+    PROPERTIES(s) READONLY edoShipmentCustomerNotInEdo
+    PROPERTIES(s) edoShipmentInviteCustomer SHOWIF edoShipmentCustomerNotInEdo(s)
+;
+
+DESIGN shipment {
+    edoDoki {
+        MOVE PROPERTY(edoShipmentCustomerNotInEdo(s)) FIRST;
+        MOVE PROPERTY(edoShipmentInviteCustomer(s)) AFTER PROPERTY(edoShipmentCustomerNotInEdo(s));
+    }
+}
+
+edoOrderCustomerNotInEdo 'ЭДО с покупателем' (Sales.Order o) = edoNotInEdoText(customer(o));
+edoOrderCustomerEdoId 'ИдЭДО покупателя' (Sales.Order o) = edoId(customer(o));
+edoOrderInviteCustomer 'Пригласить покупателя в ЭДО' (Sales.Order o) { IF customer(o) THEN edoInvite(customer(o)); }
+
+EXTEND FORM Sales.order
+    PROPERTIES(o) READONLY edoOrderCustomerNotInEdo, edoOrderCustomerEdoId
+    PROPERTIES(o) edoOrderInviteCustomer SHOWIF edoOrderCustomerNotInEdo(o)
+;
+
+DESIGN Sales.order {
+    details {
+        NEW edoDoki {
+            caption = 'ЭДО (Доки)';
+            MOVE PROPERTY(edoOrderCustomerNotInEdo(o));
+            MOVE PROPERTY(edoOrderCustomerEdoId(o));
+            MOVE PROPERTY(edoOrderInviteCustomer(o));
+        }
+    }
+}
+
+// печать документов реализации (УПД, счёт на оплату и др. — выбор шаблона MyCompany) прямо из отгрузки
+edoShipmentPrintInvoice 'Печать (по реализации)' (Shipment s) {
+    IF maxInvoice(s) THEN
+        print(maxInvoice(s));
+    ELSE
+        MESSAGE 'У отгрузки нет реализации: УПД и счёт печатаются по реализации';
+}
+
+EXTEND FORM shipment
+    PROPERTIES(s) edoShipmentPrintInvoice SHOWIF maxInvoice(s)
+;
+
+DESIGN shipment {
+    secondaryActions {
+        MOVE PROPERTY(edoShipmentPrintInvoice(s)) { valueClass = 'btn-primary'; }
     }
 }
