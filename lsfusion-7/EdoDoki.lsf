@@ -4,10 +4,12 @@
 // из lsFusion — подпись ставится в браузере (Рутокен Плагин или КриптоПро ЭЦП Browser plug-in, web/init/edoDokiSign.js).
 // «Документы ЭДО»: входящие и исходящие документообороты со статусами; приглашения контрагентов в ЭДО.
 // API Доки: https://info.1cdocs.ru/docs/main/api/intro
-// Вариант для lsFusion 7.0 и MyCompany 7 (ветка master). Лицензия: Apache License 2.0 (см. LICENSE). Версия 1.4.0.
+// Коды маркировки «Честный знак» (КИЗ) — экземпляры (Lot) строк счёта и возврата: в УПД — ДопСведТов/НомСредИдентТов/КИЗ,
+// в УКД — ДопСведТов/НомСредИдентТовДо/КИЗ (возвращённые коды); какие товары маркируются, сообщает конфигурация (edoMarked).
+// Вариант для lsFusion 7.0 и MyCompany 7 (ветка master). Лицензия: Apache License 2.0 (см. LICENSE). Версия 1.5.0.
 MODULE EdoDoki;
 
-REQUIRE InvoicePrintRu, InvoicingSettings, CreditNote, BillCanceled, InvoiceShipment, SalesOrder;
+REQUIRE InvoicePrintRu, InvoicingSettings, CreditNote, BillCanceled, InvoiceShipment, SalesOrder, InvoiceLot, BillLot;
 
 NAMESPACE EdoDoki;
 
@@ -32,6 +34,18 @@ edoSetHeaders () {
 // ---------- ИдЭДО участников ----------
 
 edoId 'ИдЭДО' = DATA STRING[100] (Partner) CHARWIDTH 20;
+// ИдЭДО введён вручную (например, у контрагента несколько операторов): загрузка из Доки его не перезаписывает,
+// приглашения и документы идут на него
+edoIdManual 'ИдЭДО задан вручную' = DATA BOOLEAN (Partner);
+
+// оператор ЭДО по префиксу ИдЭДО (самые распространённые; полный список — на сайте ФНС)
+edoOperatorName 'Оператор ЭДО' (STRING gid) = CASE
+    WHEN left(gid, 3) = r'2AE' THEN 'Калуга Астрал (Доки, 1С-ЭДО)'
+    WHEN left(gid, 3) = r'2BE' THEN 'Тензор (СБИС)'
+    WHEN left(gid, 3) = r'2BM' THEN 'СКБ Контур (Диадок)'
+    WHEN left(gid, 3) = r'2AL' THEN 'Такском'
+    WHEN left(gid, 3) = r'2LT' THEN 'Оператор-ЦРПТ'
+    WHEN gid THEN 'оператор ' + left(gid, 3);
 
 // абоненты (свои организации) из Доки: GET /api/v1/abonents
 edoAbonentGuid = DATA LOCAL STRING[36] (INTEGER);
@@ -123,7 +137,7 @@ edoLoadContacts 'Загрузить ИдЭДО контрагентов' () {
             edoId(Partner p) <- (GROUP LAST edoContactGlobalId(INTEGER j)
                                     ORDER (IF left(edoContactGlobalId(j), 3) = r'2AE' THEN 1 ELSE 0), j
                                     WHERE edoContactMatch(j, p))
-                WHERE (GROUP SUM 1 IF edoContactMatch(INTEGER k, p)) AND NOT p IS Company;
+                WHERE (GROUP SUM 1 IF edoContactMatch(INTEGER k, p)) AND NOT p IS Company AND NOT edoIdManual(p);
             edoCounterpartyId(Partner p) <- (GROUP LAST edoContactGuid(INTEGER j)
                                     ORDER (IF left(edoContactGlobalId(j), 3) = r'2AE' THEN 1 ELSE 0), j
                                     WHERE edoContactMatch(j, p))
@@ -142,12 +156,13 @@ edoSync 'Загрузить ИдЭДО из Доки' () {
 }
 
 EXTEND FORM partner
-    PROPERTIES(p) edoId
+    PROPERTIES(p) edoId, edoIdManual
 ;
 
 DESIGN partner {
     legalInfoOptions {
-        MOVE PROPERTY(edoId(p));
+        MOVE PROPERTY(edoId(p)) { tooltip = 'ИдЭДО контрагента у его оператора ЭДО. Если у контрагента несколько операторов (например, СБИС и Диадок), впишите нужный вручную: приглашения и документы пойдут на него, а загрузка из Доки его не перезапишет.'; }
+        MOVE PROPERTY(edoIdManual(p));
     }
 }
 
@@ -185,6 +200,13 @@ edoFileId (Invoice i) = r'ON_NSCHFDOPPR_' + edoId(customer(i)) + r'_' + edoId(co
                         edoDateCompact(date(i)) + r'_' + edoGuid(i) + r'_0_0_0_0_0_00';
 
 edoTax (InvoiceLine l) = taxAmount(l) IF taxAmount(l) > 0;
+
+// ---------- маркировка «Честный знак» ----------
+// товар маркируется: коды его экземпляров (Lot) в строке счёта уходят в УПД, в строке возврата — в УКД.
+// Конфигурация реализует: edoMarked(Product p) += <признак маркировки>; без реализации УПД и УКД — без кодов.
+edoMarked = ABSTRACT BOOLEAN (Item);
+// код в УПД — без GS и криптохвоста, как он хранится в Lot (01 + GTIN + 21 + серийный номер)
+edoKiz (InvoiceLine l, Lot t) = id(t) IF quantity(l, t) > 0 AND edoMarked(item(l));
 edoNet (InvoiceLine l) = amount(l) (-) edoTax(l);
 edoNet (Invoice i) = GROUP SUM edoNet(InvoiceLine l) IF invoice(l) = i;
 edoTax (Invoice i) = GROUP SUM edoTax(InvoiceLine l) IF invoice(l) = i;
@@ -229,6 +251,7 @@ GROUP edoCur EXTID 'ДенИзм' : edoInv;
 
 GROUP edoTab EXTID 'ТаблСчФакт' : edoDoc;
 GROUP edoLineDop EXTID 'ДопСведТов';
+GROUP edoLineKiz EXTID 'НомСредИдентТов' : edoLineDop;
 GROUP edoLineExc EXTID 'Акциз';
 GROUP edoLineTax EXTID 'СумНал';
 GROUP edoTot EXTID 'ВсегоОпл' : edoTab;
@@ -243,7 +266,7 @@ GROUP edoSgnFio EXTID 'ФИО' : edoSgn;
 FORM edoUpd FORMEXTID 'Файл'
     OBJECTS i = Invoice PANEL
     PROPERTIES fileId = edoFileId(i) EXTID 'ИдФайл' ATTR, formatVersion = r'5.03' EXTID 'ВерсФорм' ATTR,
-               programVersion = r'lsFusion EdoDoki 1.4' EXTID 'ВерсПрог' ATTR
+               programVersion = r'lsFusion EdoDoki 1.5' EXTID 'ВерсПрог' ATTR
 
     PROPERTIES IN edoDoc
                knd = r'1115131' EXTID 'КНД' ATTR, function = r'ДОП' EXTID 'Функция' ATTR,
@@ -309,6 +332,11 @@ FORM edoUpd FORMEXTID 'Файл'
     PROPERTIES IN edoLineExc lineNoExcise = ('без акциза' IF l IS InvoiceLine) EXTID 'БезАкциз'
     PROPERTIES IN edoLineTax lineTax = edoTax(l) EXTID 'СумНал', lineNoTax = ('без НДС' IF NOT edoTax(l)) EXTID 'БезНДС'
     FILTERS invoice(l) = i
+
+    OBJECTS k = Lot EXTID 'КИЗ' IN edoLineKiz
+    PROPERTIES kiz = edoKiz(l, k) EXTID 'value'
+    FILTERS edoKiz(l, k)
+    ORDERS kiz
 
     PROPERTIES IN edoTot totNet = edoNet(i) EXTID 'СтТовБезНДСВсего' ATTR, totAmount = amount(i) EXTID 'СтТовУчНалВсего' ATTR
     PROPERTIES IN edoTotTax totTax = edoTax(i) EXTID 'СумНал', totNoTax = ('без НДС' IF NOT edoTax(i)) EXTID 'БезНДС'
@@ -450,6 +478,10 @@ edoUkdAmountDec (Bill b) = GROUP SUM edoUkdAmountDec(InvoiceLine il, b);
 edoUkdNetDec (Bill b) = GROUP SUM edoUkdNetDec(InvoiceLine il, b);
 edoUkdTaxDec (Bill b) = GROUP SUM edoUkdTaxDec(InvoiceLine il, b);
 edoUkdLineNo (InvoiceLine il, Bill b) = PARTITION SUM 1 IF edoUkdReturned(il, b) ORDER index(il), il BY b;
+// возвращённые коды маркировки: в УКД «до изменения» — только они, «после изменения» по ним не заполняется
+// (методические рекомендации ЦРПТ: указываются изменённые КИ, на возврат — только НомСредИдентТовДо)
+edoUkdKiz (InvoiceLine il, Bill b, Lot t) = id(t) IF edoMarked(item(il)) AND
+    (GROUP SUM quantity(BillLine l, t) IF bill(l) = b AND invoiceLine(l) = il) > 0;
 
 edoUkdFileId (Bill b) = r'ON_NKORSCHFDOPPR_' + edoId(edoUkdBuyer(b)) + r'_' + edoId(edoUkdSeller(b)) + r'_' +
                         edoDateCompact(date(b)) + r'_' + edoUkdGuid(b) + r'_0_0_0_0_0_00';
@@ -487,6 +519,7 @@ GROUP ukLineTaxAfter EXTID 'СумНалПосле';
 GROUP ukLineTaxDiff EXTID 'СумНалРазн';
 GROUP ukLineAmount EXTID 'СтТовУчНал';
 GROUP ukLineDop EXTID 'ДопСведТов';
+GROUP ukLineKizBefore EXTID 'НомСредИдентТовДо' : ukLineDop;
 GROUP ukTotDec EXTID 'ВсегоУм' : ukTab;
 GROUP ukTotDecTax EXTID 'СумНалВсего' : ukTotDec;
 
@@ -500,7 +533,7 @@ GROUP ukSgnFio EXTID 'ФИО' : ukSgn;
 FORM edoUkd FORMEXTID 'Файл'
     OBJECTS b = Bill PANEL
     PROPERTIES fileId = edoUkdFileId(b) EXTID 'ИдФайл' ATTR, formatVersion = r'5.02' EXTID 'ВерсФорм' ATTR,
-               programVersion = r'lsFusion EdoDoki 1.4' EXTID 'ВерсПрог' ATTR
+               programVersion = r'lsFusion EdoDoki 1.5' EXTID 'ВерсПрог' ATTR
 
     PROPERTIES IN ukDoc
                knd = r'1115133' EXTID 'КНД' ATTR,
@@ -559,6 +592,11 @@ FORM edoUkd FORMEXTID 'Файл'
     PROPERTIES IN ukLineDop lineKind = (r'1' IF l IS InvoiceLine) EXTID 'ПрТовРаб' ATTR,
                lineCode = (OVERRIDE reference(item(l)), idItem(l)) EXTID 'КодТов' ATTR
     FILTERS edoUkdReturned(l, b)
+
+    OBJECTS k = Lot EXTID 'КИЗ' IN ukLineKizBefore
+    PROPERTIES kiz = edoUkdKiz(l, b, k) EXTID 'value'
+    FILTERS edoUkdKiz(l, b, k)
+    ORDERS kiz
 
     PROPERTIES IN ukTotDec totNetDec = edoUkdNetDec(b) EXTID 'СтТовБезНДСВсего' ATTR,
                totAmountDec = edoUkdAmountDec(b) EXTID 'СтТовУчНалВсего' ATTR
@@ -1319,6 +1357,18 @@ edoInvitationStatusName 'Приглашение в ЭДО' (Partner p) = CASE
 edoInviteDryRun = DATA LOCAL NESTED BOOLEAN ();
 edoInviteLog = DATA LOCAL NESTED TEXT ();
 
+// исходящие приглашения с ИдЭДО получателя (поиск ID только что отправленного)
+edoAnyInvitationId = DATA LOCAL STRING[36] (INTEGER);
+edoAnyInvitationDate = DATA LOCAL STRING[40] (INTEGER);
+edoAnyInvitationGlobalId = DATA LOCAL STRING[100] (INTEGER);
+GROUP edoAnyRecipient EXTID 'recipient';
+FORM edoInvitationsOutAny
+    OBJECTS data = INTEGER
+    PROPERTIES(data) edoAnyInvitationId EXTID 'id', edoAnyInvitationDate EXTID 'sentDate'
+    PROPERTIES(data) IN edoAnyRecipient edoAnyInvitationGlobalId EXTID 'globalId'
+    FILTERS imported(data)
+;
+
 // ИдЭДО по ИНН/КПП
 edoFoundGlobalId = DATA LOCAL STRING[100] (INTEGER);
 
@@ -1329,6 +1379,17 @@ FORM edoGlobalIds
 ;
 
 edoLookupResult = DATA LOCAL STRING[100] ();
+edoFoundOperator 'Оператор' (INTEGER j) = edoOperatorName(edoFoundGlobalId(j));
+edoFoundRoaming 'Роуминг' (INTEGER j) = TRUE IF edoFoundGlobalId(j) AND NOT left(edoFoundGlobalId(j), 3) = r'2AE';
+
+FORM edoChooseGlobalId 'Выберите ИдЭДО контрагента'
+    OBJECTS j = INTEGER
+    PROPERTIES(j) READONLY edoFoundGlobalId, edoFoundOperator, edoFoundRoaming
+    FILTERS edoFoundGlobalId(j)
+;
+DESIGN edoChooseGlobalId {
+    PROPERTY(edoFoundGlobalId(j)) { caption = 'ИдЭДО'; charWidth = 45; }
+}
 
 edoLookupGlobalId (Partner p) {
     edoLookupResult() <- NULL;
@@ -1346,28 +1407,40 @@ edoInvite 'Пригласить в ЭДО' (Partner p) {
         MESSAGE 'Не настроено подключение к Доки (Настройки, вкладка «ЭДО (Доки)»)';
         RETURN;
     }
-    IF edoId(p) THEN {
-        MESSAGE 'У партнёра уже есть ИдЭДО ' + edoId(p) + ': связь в Доки установлена';
+    IF edoId(p) AND NOT edoIdManual(p) THEN {
+        MESSAGE 'У партнёра уже есть ИдЭДО ' + edoId(p) + ': связь в Доки установлена. Если нужен другой оператор, ' +
+                'впишите ИдЭДО вручную в карточке партнёра и пригласите снова.';
         RETURN;
     }
-    IF NOT inn(p) THEN {
+    IF NOT inn(p) AND NOT edoIdManual(p) THEN {
         MESSAGE 'У партнёра не заполнен ИНН';
         RETURN;
     }
     APPLY;
     IF canceled() THEN RETURN;
-    TRY {
-        edoLookupGlobalId(p);
-    } CATCH {
-        MESSAGE (IF statusHttp() = 400 THEN 'Доки не приняли ИНН/КПП партнёра «' + name(p) + '»: проверьте ИНН (и КПП у организации)'
-                 ELSE 'Доки не нашли контрагента по ИНН: ' + messageCaughtException());
-        RETURN;
+    IF edoIdManual(p) AND edoId(p) THEN
+        edoLookupResult() <- edoId(p);
+    ELSE {
+        TRY {
+            edoLookupGlobalId(p);
+        } CATCH {
+            MESSAGE (IF statusHttp() = 400 THEN 'Доки не приняли ИНН/КПП партнёра «' + name(p) + '»: проверьте ИНН (и КПП у организации)'
+                     ELSE 'Доки не нашли контрагента по ИНН: ' + messageCaughtException());
+            RETURN;
+        }
+        // у контрагента несколько ИдЭДО (несколько операторов) — выбирает пользователь
+        IF (GROUP SUM 1 IF edoFoundGlobalId(INTEGER j)) > 1 AND NOT edoInviteDryRun() THEN {
+            DIALOG edoChooseGlobalId OBJECTS j INPUT DO
+                edoLookupResult() <- edoFoundGlobalId(j);
+            ELSE RETURN;
+        }
     }
     LOCAL result = FILE ();
     LOCAL body = FILE ();
     IF edoLookupResult() THEN {
         IF NOT edoInviteDryRun() THEN
-            ASK 'Отправить «' + name(p) + '» приглашение к обмену документами в Доки (ИдЭДО ' + edoLookupResult() + ')?' DO { } ELSE RETURN;
+            ASK 'Отправить «' + name(p) + '» приглашение к обмену документами в Доки на ИдЭДО ' + edoLookupResult() +
+                ' (' + edoOperatorName(edoLookupResult()) + ')?' DO { } ELSE RETURN;
         EXPORT JSON FROM recipientGlobalId = edoLookupResult() TO body;
         IF edoInviteDryRun() THEN {
             fileToString(body(), 'UTF-8');
@@ -1382,8 +1455,20 @@ edoInvite 'Пригласить в ЭДО' (Partner p) {
             RETURN;
         }
         fileToString(result(), 'UTF-8');
-        NEWSESSION {
-            edoInvitationId(p) <- STRING[36](replace(trim(resultString()), '"', ''));
+        LOCAL newInvitation = STRING[36] ();
+        newInvitation() <- STRING[36](replace(trim(resultString()), '"', ''));
+        // Доки не всегда отдают ID в ответе — тогда берём последнее приглашение этому ИдЭДО из исходящих
+        IF NOT length(newInvitation()) = 36 THEN {
+            edoSetHeaders();
+            TRY {
+                EXTERNAL HTTP GET edoApiUrl() + r'/api/v1/invitations/outgoing?count=100' HEADERS edoHeaders TO result;
+                IMPORT edoInvitationsOutAny JSON FROM result();
+                newInvitation() <- GROUP LAST edoAnyInvitationId(INTEGER j) ORDER edoAnyInvitationDate(j), j
+                    WHERE edoAnyInvitationGlobalId(j) = edoLookupResult();
+            } CATCH { }
+        }
+        NEWSESSION NESTED (newInvitation) {
+            edoInvitationId(p) <- newInvitation();
             edoInvitationStatus(p) <- r'Sent';
             edoInvitationDateTime(p) <- currentDateTime();
             APPLY;
@@ -2064,3 +2149,7 @@ DESIGN shipment {
         MOVE PROPERTY(edoShipmentPrintInvoice(s)) { valueClass = 'btn-primary'; }
     }
 }
+
+// ИдЭДО, введённый пользователем в карточке партнёра или в мастере, считается заданным вручную
+WHEN LOCAL FORMS partner, edoWizard CHANGED(edoId(Partner p)) AND NOT CHANGED(edoIdManual(p)) DO
+    edoIdManual(p) <- TRUE IF edoId(p);
